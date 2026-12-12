@@ -83,9 +83,11 @@ extension PairingError: LocalizedError {
 }
 
 public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, SensorPairingProtocol {
-    private static let maximumPostActivationAttempts = 3
-    private static let postActivationBackoff: [TimeInterval] = [1, 2, 3]
+    private static let maximumPostActivationAttempts = 4
+    private static let postActivationBackoff: [TimeInterval] = [2, 3, 4, 5]
     private static let maximumPatchInfoAttempts = 3
+    private static let maximumFRAMReadAttempts = 3
+    private static let maximumIdentificationAttempts = 3
     private let nfcLogger = Logger(forType: SensorPairingService.self)
 
     /// Receives pairing diagnostics for Loop/Trio DeviceManager share-logs.
@@ -96,6 +98,7 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
     private var errorSubject = PassthroughSubject<Error, Never>()
     private var phaseSubject = PassthroughSubject<SensorPairingPhase, Never>()
     private var isHandlingTag = false
+    private var identificationAttempts = 0
     private var activationConfirmed = false
     private var pairingCompleted = false
     private var terminalErrorSent = false
@@ -117,6 +120,7 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
             throw PairingError.nfcNotSupported
         }
         isHandlingTag = false
+        identificationAttempts = 0
         activationConfirmed = false
         pairingCompleted = false
         terminalErrorSent = false
@@ -200,7 +204,7 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
         session.connect(to: firstTag) { error in
             if let error {
                 self.logNFC("phase=connection event=failed error=\(type(of: error))")
-                self.failPairing(session: session, error: .noTagInfo)
+                self.retryIdentificationOrFail(session: session, error: .noTagInfo)
                 return
             }
 
@@ -208,20 +212,20 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
                 switch result {
                 case let .failure(error):
                     self.logNFC("phase=identification event=system_info_failed error=\(type(of: error))")
-                    self.failPairing(session: session, error: .noTagInfo)
+                    self.retryIdentificationOrFail(session: session, error: .noTagInfo)
                     return
                 case .success:
                     let sensorUID = Data(tag.identifier.reversed())
                     guard sensorUID.count == 8 else {
                         self.logNFC("Libre2 NFC: unexpected UID length: \(sensorUID.count)")
-                        self.failPairing(session: session, error: .noSensorData)
+                        self.retryIdentificationOrFail(session: session, error: .noSensorData)
                         return
                     }
 
                     self.readPatchInfo(tag: tag, attempt: 1) { patchResult in
                         switch patchResult {
                         case let .failure(error):
-                            self.failPairing(session: session, error: error)
+                            self.retryIdentificationOrFail(session: session, error: error)
                         case let .success(patchInfo):
                             let sensorType = SensorType(patchInfo: patchInfo)
                             self.logNFC(
@@ -241,8 +245,8 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
                                 .readSensorData(tag: tag, sensorUID: sensorUID, patchInfo: patchInfo,
                                                 sensorType: sensorType) { initialResult in
                                     switch initialResult {
-                                    case .failure:
-                                        self.failPairing(session: session, error: .framConfirmationFailed)
+                                    case let .failure(error):
+                                        self.retryIdentificationOrFail(session: session, error: error)
                                     case let .success(initial):
                                         self.finishPairing(
                                             tag: tag,
@@ -425,12 +429,28 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
                     case let .success(reread):
                         let state = reread.sensorData.state
                         self.logNFC("phase=fram_confirmation event=state_read state=\(state.description)")
-                        guard state == .starting || state == .ready else {
-                            completion(.failure(.framConfirmationFailed))
+                        if state.isReadyToEnableLibre2Streaming {
+                            self.activationStateMachine.apply(.confirmationSucceeded)
+                            completion(.success(reread.sensorData))
                             return
                         }
-                        self.activationStateMachine.apply(.confirmationSucceeded)
-                        completion(.success(reread.sensorData))
+                        if state.shouldRetryLibre2ActivationConfirmation {
+                            self.activationStateMachine.apply(.transientReadFailure)
+                            self.logNFC(
+                                "phase=fram_confirmation event=still_starting attempt=\(attempt) state=\(state.description)"
+                            )
+                            self.confirmActivationAfterRestart(
+                                tag: tag,
+                                session: session,
+                                sensorUID: sensorUID,
+                                patchInfo: patchInfo,
+                                sensorType: sensorType,
+                                attempt: attempt + 1,
+                                completion: completion
+                            )
+                            return
+                        }
+                        completion(.failure(.unexpectedSensorState))
                     }
                 }
             }
@@ -557,13 +577,27 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
         sensorUID: Data,
         patchInfo: Data,
         sensorType: SensorType,
+        attempt: Int = 1,
         completion: @escaping (Result<(fram: Data, sensorData: SensorData), PairingError>) -> Void
     ) {
         readFRAM(tag: tag) { result in
             switch result {
             case let .failure(error):
-                self.logNFC("Libre2 NFC: FRAM read failed: \(error.localizedDescription)")
-                completion(.failure(.noSensorData))
+                self.logNFC(
+                    "Libre2 NFC: FRAM read failed attempt=\(attempt): \(error.localizedDescription)"
+                )
+                guard attempt < Self.maximumFRAMReadAttempts else {
+                    completion(.failure(.noSensorData))
+                    return
+                }
+                self.readSensorData(
+                    tag: tag,
+                    sensorUID: sensorUID,
+                    patchInfo: patchInfo,
+                    sensorType: sensorType,
+                    attempt: attempt + 1,
+                    completion: completion
+                )
             case let .success(fram):
                 guard fram.count == 344 else {
                     self.logNFC("Libre2 NFC: unexpected FRAM length: \(fram.count)")
@@ -627,6 +661,30 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
             }
         }
         readRequest(0)
+    }
+
+    private func retryIdentificationOrFail(session: NFCTagReaderSession, error: PairingError) {
+        let retryable: Bool
+        switch error {
+        case .noTagInfo, .noSensorData, .noPatchInfo:
+            retryable = identificationAttempts + 1 < Self.maximumIdentificationAttempts
+        default:
+            retryable = false
+        }
+
+        guard retryable else {
+            failPairing(session: session, error: error)
+            return
+        }
+
+        identificationAttempts += 1
+        isHandlingTag = false
+        logNFC("phase=scanning event=restart_polling attempt=\(identificationAttempts) error=\(error)")
+        session.alertMessage = LocalizedString(
+            "Hold the top of your iPhone near the sensor to pair",
+            comment: ""
+        )
+        session.restartPolling()
     }
 
     private func failPairing(session: NFCTagReaderSession, error: PairingError) {
