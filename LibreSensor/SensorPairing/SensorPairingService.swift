@@ -1,6 +1,7 @@
 import Combine
 import CoreNFC
 import Foundation
+import os.log
 
 public enum PairingError: Error {
     case noTagInfo
@@ -84,6 +85,11 @@ extension PairingError: LocalizedError {
 public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, SensorPairingProtocol {
     private static let maximumPostActivationAttempts = 3
     private static let postActivationBackoff: [TimeInterval] = [1, 2, 3]
+    private static let maximumPatchInfoAttempts = 3
+    private let nfcLogger = Logger(forType: SensorPairingService.self)
+
+    /// Receives pairing diagnostics for Loop/Trio DeviceManager share-logs.
+    public var deviceLogHandler: ((String) -> Void)?
 
     private var session: NFCTagReaderSession?
     private var readingsSubject = PassthroughSubject<SensorPairingInfo, Never>()
@@ -205,39 +211,32 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
                     self.failPairing(session: session, error: .noTagInfo)
                     return
                 case .success:
-                    tag
-                        .customCommand(requestFlags: .highDataRate, customCommandCode: 0xA1,
-                                       customRequestParameters: Data()) { response, error in
-                            if let error {
-                                self.logNFC("phase=identification event=patch_info_failed error=\(type(of: error))")
-                                self.failPairing(session: session, error: .noPatchInfo)
-                                return
-                            }
+                    let sensorUID = Data(tag.identifier.reversed())
+                    guard sensorUID.count == 8 else {
+                        self.logNFC("Libre2 NFC: unexpected UID length: \(sensorUID.count)")
+                        self.failPairing(session: session, error: .noSensorData)
+                        return
+                    }
 
-                            let sensorUID = Data(tag.identifier.reversed())
-                            let patchInfo = response
-
-                            guard sensorUID.count == 8 else {
-                                self.logNFC("Libre2 NFC: unexpected UID length: \(sensorUID.count)")
-                                self.failPairing(session: session, error: .noSensorData)
-                                return
-                            }
-
-                            guard patchInfo.count >= 6 else {
-                                self.logNFC("phase=identification event=patch_info_too_short length=\(patchInfo.count)")
-                                self.failPairing(session: session, error: .noPatchInfo)
-                                return
-                            }
-
+                    self.readPatchInfo(tag: tag, attempt: 1) { patchResult in
+                        switch patchResult {
+                        case let .failure(error):
+                            self.failPairing(session: session, error: error)
+                        case let .success(patchInfo):
                             let sensorType = SensorType(patchInfo: patchInfo)
-                            self.logNFC("phase=identification event=supported_sensor type=\(sensorType)")
+                            self.logNFC(
+                                "phase=identification event=patch_info hex=\(patchInfo.hex) type=\(sensorType)"
+                            )
 
                             guard sensorType == .libre2 else {
-                                self.logNFC("Libre2 NFC: wrong sensor type detected: \(sensorType)")
+                                self.logNFC(
+                                    "phase=identification event=rejected_sensor type=\(sensorType) hex=\(patchInfo.hex)"
+                                )
                                 self.failPairing(session: session, error: .wrongSensorType)
                                 return
                             }
 
+                            self.logNFC("phase=identification event=supported_sensor type=\(sensorType)")
                             self
                                 .readSensorData(tag: tag, sensorUID: sensorUID, patchInfo: patchInfo,
                                                 sensorType: sensorType) { initialResult in
@@ -256,6 +255,7 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
                                     }
                                 }
                         }
+                    }
                 }
             }
         }
@@ -485,6 +485,73 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
         }
     }
 
+    private func readPatchInfo(
+        tag: NFCISO15693Tag,
+        attempt: Int,
+        completion: @escaping (Result<Data, PairingError>) -> Void
+    ) {
+        tag.customCommand(
+            requestFlags: .highDataRate,
+            customCommandCode: 0xA1,
+            customRequestParameters: Data()
+        ) { response, error in
+            if let error {
+                self.logNFC(
+                    "phase=identification event=patch_info_failed attempt=\(attempt) error=\(type(of: error))"
+                )
+                self.retryPatchInfoIfPossible(tag: tag, attempt: attempt, reason: "nfc_error", completion: completion)
+                return
+            }
+
+            let patchInfo = Self.normalizedPatchInfo(response)
+            self.logNFC(
+                "phase=identification event=patch_info_read attempt=\(attempt) length=\(response.count) hex=\(response.hex) normalized=\(patchInfo.hex)"
+            )
+
+            guard patchInfo.count >= 6 else {
+                self.logNFC(
+                    "phase=identification event=patch_info_too_short attempt=\(attempt) length=\(patchInfo.count) hex=\(patchInfo.hex)"
+                )
+                self.retryPatchInfoIfPossible(tag: tag, attempt: attempt, reason: "too_short", completion: completion)
+                return
+            }
+
+            let sensorType = SensorType(patchInfo: patchInfo)
+            if sensorType == .unknown, attempt < Self.maximumPatchInfoAttempts {
+                self.logNFC(
+                    "phase=identification event=patch_info_retry attempt=\(attempt) type=\(sensorType) hex=\(patchInfo.hex)"
+                )
+                self.readPatchInfo(tag: tag, attempt: attempt + 1, completion: completion)
+                return
+            }
+
+            completion(.success(patchInfo))
+        }
+    }
+
+    private func retryPatchInfoIfPossible(
+        tag: NFCISO15693Tag,
+        attempt: Int,
+        reason: String,
+        completion: @escaping (Result<Data, PairingError>) -> Void
+    ) {
+        guard attempt < Self.maximumPatchInfoAttempts else {
+            self.logNFC("phase=identification event=patch_info_exhausted reason=\(reason)")
+            completion(.failure(.noPatchInfo))
+            return
+        }
+        self.logNFC("phase=identification event=patch_info_retry attempt=\(attempt) reason=\(reason)")
+        self.readPatchInfo(tag: tag, attempt: attempt + 1, completion: completion)
+    }
+
+    /// iOS sometimes prepends a status/command byte (0x00 or 0xA1) to the 6-byte patch info.
+    static func normalizedPatchInfo(_ response: Data) -> Data {
+        if response.count > 6, response[0] == 0x00 || response[0] == 0xA1 {
+            return Data(response.dropFirst())
+        }
+        return response
+    }
+
     private func readSensorData(
         tag: NFCISO15693Tag,
         sensorUID: Data,
@@ -574,7 +641,11 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
     }
 
     private func logNFC(_ message: String) {
-        print("[Libre2Pairing] \(message)")
+        let line = "[Libre2Pairing] \(message)"
+        print(line)
+        nfcLogger.info("\(line, privacy: .public)")
+        Libre2NFCPairingDiagnostics.record(line)
+        deviceLogHandler?(line)
     }
 
     private func readRaw(
@@ -661,13 +732,21 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
                         let blockToWrite = bytesToWrite[i * 8 ... i * 8 + 7]
 
                         // FIXME: doesn't work as the custom commands C1 or A5 for other chips
-                        tag.extendedWriteSingleBlock(requestFlags: .highDataRate, blockNumber: startBlock + i, dataBlock: blockToWrite) { error in
+                        tag.extendedWriteSingleBlock(
+                            requestFlags: .highDataRate,
+                            blockNumber: startBlock + i,
+                            dataBlock: blockToWrite
+                        ) { error in
                             if error != nil {
                                 if i != blocks - 1 { return }
                             }
 
                             if i == blocks - 1 {
-                                tag.customCommand(requestFlags: .highDataRate, customCommandCode: 0xA2, customRequestParameters: Data(backdoor)) { _, error in
+                                tag.customCommand(
+                                    requestFlags: .highDataRate,
+                                    customCommandCode: 0xA2,
+                                    customRequestParameters: Data(backdoor)
+                                ) { _, error in
                                     handler(address, data, error)
                                 }
                             }
@@ -686,21 +765,31 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
 
                     for i in 0 ..< requests {
                         let startIndex = startBlock - 0xF860 / 8 + i * requestBlocks
-                        let endIndex = startIndex + (i == requests - 1 ? (remainder == 0 ? requestBlocks : remainder) : requestBlocks) - (requestBlocks > 1 ? 1 : 0)
+                        let endIndex = startIndex +
+                            (i == requests - 1 ? (remainder == 0 ? requestBlocks : remainder) : requestBlocks) -
+                            (requestBlocks > 1 ? 1 : 0)
                         let blockRange = NSRange(UInt8(startIndex) ... UInt8(endIndex))
 
                         var dataBlocks = [Data]()
                         for j in startIndex ... endIndex { dataBlocks.append(blocksToWrite[j - startIndex]) }
 
                         // TODO: write to 16-bit addresses as the custom cummand C4 for other chips
-                        tag.writeMultipleBlocks(requestFlags: [.highDataRate, .address], blockRange: blockRange, dataBlocks: dataBlocks) { error in // TEST
+                        tag.writeMultipleBlocks(
+                            requestFlags: [.highDataRate, .address],
+                            blockRange: blockRange,
+                            dataBlocks: dataBlocks
+                        ) { error in // TEST
                             if error != nil {
                                 if i != requests - 1 { return }
                             }
 
                             if i == requests - 1 {
                                 // Lock
-                                tag.customCommand(requestFlags: .highDataRate, customCommandCode: 0xA2, customRequestParameters: Data(backdoor)) {
+                                tag.customCommand(
+                                    requestFlags: .highDataRate,
+                                    customCommandCode: 0xA2,
+                                    customRequestParameters: Data(backdoor)
+                                ) {
                                     _, error in
 
                                     handler(address, data, error)
@@ -721,10 +810,15 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
             // Enables Bluetooth on Libre 2. Returns peripheral MAC address to connect to.
             // unlockCode could be any 32 bit value. The unlockCode and sensor Uid / patchInfo
             // will have also to be provided to the login function when connecting to peripheral.
-            b = [UInt8(unlockCode & 0xFF), UInt8((unlockCode >> 8) & 0xFF), UInt8((unlockCode >> 16) & 0xFF), UInt8((unlockCode >> 24) & 0xFF)]
-            y = UInt16(patchInfo[4...5]) ^ UInt16(b[1], b[0])
+            b = [
+                UInt8(unlockCode & 0xFF),
+                UInt8((unlockCode >> 8) & 0xFF),
+                UInt8((unlockCode >> 16) & 0xFF),
+                UInt8((unlockCode >> 24) & 0xFF),
+            ]
+            y = UInt16(patchInfo[4 ... 5]) ^ UInt16(b[1], b[0])
         } else {
-            y = 0x1b6a
+            y = 0x1B6A
         }
 
         let d = Libre2.usefulFunction(id: [UInt8](sensorUID), x: UInt16(code.rawValue), y: y)

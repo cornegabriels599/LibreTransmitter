@@ -1,32 +1,19 @@
-//
-//  LibreTransmitterManager.swift
-//  Created by LoopKit Authors on 25/02/2019.
-//  Copyright © 2019 LoopKit Authors. All rights reserved.
-//
-
+import Combine
 import Foundation
 import LoopKit
 import LoopKitUI
 import UIKit
 import UserNotifications
-import Combine
 
 import CoreBluetooth
 import HealthKit
 import os.log
 
 open class LibreTransmitterManagerV3: CGMManager, LibreTransmitterDelegate {
-    
-    
-
-    
-   
-    
-
     public typealias GlucoseArrayWithPrediction = (trends: [LibreGlucose], historical: [LibreGlucose], prediction: [LibreGlucose])
     public lazy var logger = Logger(forType: Self.self)
 
-    public let isOnboarded = true   // No distinction between created and onboarded
+    public let isOnboarded = true // No distinction between created and onboarded
 
     private var alertsUnitPreference = DisplayGlucosePreference(displayGlucoseUnit: .milligramsPerDeciliter)
 
@@ -40,9 +27,7 @@ open class LibreTransmitterManagerV3: CGMManager, LibreTransmitterDelegate {
 
     public var glucoseDisplay: GlucoseDisplayable?
 
-    public func acknowledgeAlert(alertIdentifier: Alert.AlertIdentifier) {
-
-    }
+    public func acknowledgeAlert(alertIdentifier _: Alert.AlertIdentifier) {}
 
     public func getSoundBaseURL() -> URL? {
         nil
@@ -89,7 +74,7 @@ open class LibreTransmitterManagerV3: CGMManager, LibreTransmitterDelegate {
 
     public var cgmManagerDelegate: CGMManagerDelegate? {
         get {
-            return delegate.delegate
+            delegate.delegate
         }
         set {
             delegate.delegate = newValue
@@ -98,7 +83,7 @@ open class LibreTransmitterManagerV3: CGMManager, LibreTransmitterDelegate {
 
     public var delegateQueue: DispatchQueue! {
         get {
-            return delegate.queue
+            delegate.queue
         }
         set {
             delegate.queue = newValue
@@ -163,6 +148,7 @@ open class LibreTransmitterManagerV3: CGMManager, LibreTransmitterDelegate {
             "SensorData: \(getPersistedSensorDataForDebug())",
             "providesBLEHeartbeat: \(providesBLEHeartbeat)",
             "Metainfo::\n\(AppMetaData.allProperties)",
+            "Last NFC pairing:\n\(Libre2NFCPairingDiagnostics.dump)",
             "",
         ].joined(separator: "\n")
     }
@@ -199,16 +185,15 @@ open class LibreTransmitterManagerV3: CGMManager, LibreTransmitterDelegate {
                 // once we have a new glucose value, we can update the isalarming property
                 if let activeAlarms = UserDefaults.standard.glucoseSchedules?.getActiveAlarms(newValue.glucoseDouble) {
                     DispatchQueue.main.async {
-                        self.alarmStatus.isAlarming = ([.high, .low].contains(activeAlarms))
+                        self.alarmStatus.isAlarming = [.high, .low].contains(activeAlarms)
                         self.alarmStatus.glucoseScheduleAlarmResult = activeAlarms
                     }
                 } else {
                     DispatchQueue.main.async {
-                    self.alarmStatus.isAlarming = false
-                    self.alarmStatus.glucoseScheduleAlarmResult = .none
+                        self.alarmStatus.isAlarming = false
+                        self.alarmStatus.glucoseScheduleAlarmResult = .none
                     }
                 }
-
             }
 
             logger.debug("latestBackfill set, newvalue is \(newValue.glucose)")
@@ -222,22 +207,19 @@ open class LibreTransmitterManagerV3: CGMManager, LibreTransmitterDelegate {
 
                 trend = oldIsRecentEnough ? newValue.GetGlucoseTrend(last: oldValue) : nil
 
-                self.glucoseDisplay = ConcreteGlucoseDisplayable(isStateValid: newValue.isStateValid, trendType: trend, isLocal: true)
+                glucoseDisplay = ConcreteGlucoseDisplayable(isStateValid: newValue.isStateValid, trendType: trend, isLocal: true)
             } else {
                 // could consider setting this to ConcreteSensorDisplayable with trendtype GlucoseTrend.flat, but that would be kinda lying
-                self.glucoseDisplay = nil
+                glucoseDisplay = nil
             }
         }
-
     }
 
-    static public let pluginIdentifier: String = "LibreTransmitterManagerV3"
+    public static let pluginIdentifier: String = "LibreTransmitterManagerV3"
 
-    public required convenience init?(rawState: CGMManager.RawStateValue) {
-
+    public required convenience init?(rawState _: CGMManager.RawStateValue) {
         self.init()
         logger.debug("LibreTransmitterManager  has run init from rawstate")
-        
     }
 
     public var rawState: CGMManager.RawStateValue {
@@ -300,7 +282,7 @@ open class LibreTransmitterManagerV3: CGMManager, LibreTransmitterDelegate {
         lastConnected = nil
         lastDirectUpdate = nil
     }
-    
+
     open func establishProxy() {
         logger.debug("LibreTransmitterManager establishProxy called")
 
@@ -323,13 +305,13 @@ open class LibreTransmitterManagerV3: CGMManager, LibreTransmitterDelegate {
     public var sensorInfoObservable = SensorInfo()
     public var glucoseInfoObservable = GlucoseInfo()
 
-    var dateFormatter: DateFormatter = ({
+    var dateFormatter: DateFormatter = {
         let df = DateFormatter()
         df.dateStyle = .long
         df.timeStyle = .full
         df.locale = Locale.current
         return df
-    })()
+    }()
 
     // when was the libre2 direct ble update last received?
     var lastDirectUpdate: Date?
@@ -337,7 +319,11 @@ open class LibreTransmitterManagerV3: CGMManager, LibreTransmitterDelegate {
     internal var countTimesWithoutData: Int = 0
 
     open var pairingService: SensorPairingProtocol {
-        SensorPairingService()
+        let service = SensorPairingService()
+        service.deviceLogHandler = { [weak self] message in
+            self?.logDeviceCommunication(message, type: .connection)
+        }
+        return service
     }
 
     open var bluetoothSearcher: BluetoothSearcher {
@@ -371,21 +357,22 @@ extension LibreTransmitterManagerV3 {
             logger.debug("Tried to predict glucose value but failed!")
             return nil
         }
-
     }
 
-    public func setObservables(sensorData: SensorDataProtocol?, bleData: Libre2.LibreBLEResponse?, metaData: LibreTransmitterMetadata?) {
+    public func setObservables(
+        sensorData: SensorDataProtocol?,
+        bleData: Libre2.LibreBLEResponse?,
+        metaData: LibreTransmitterMetadata?
+    ) {
         logger.debug("setObservables called")
         DispatchQueue.main.async {
-
-            if let metaData=metaData {
+            if let metaData = metaData {
                 self.logger.debug("will set transmitterInfoObservable")
                 self.transmitterInfoObservable.battery = metaData.batteryString
                 self.transmitterInfoObservable.hardware = metaData.hardware ?? ""
                 self.transmitterInfoObservable.firmware = metaData.firmware ?? ""
                 self.transmitterInfoObservable.sensorType = metaData.sensorType()?.description ?? "Unknown"
                 self.transmitterInfoObservable.transmitterMacAddress = metaData.macAddress ?? ""
-
             }
             let now = Date.now
 
@@ -399,27 +386,26 @@ extension LibreTransmitterManagerV3 {
                 self.sensorInfoObservable.sensorMinutesLeft = sensorData.minutesLeft
                 self.sensorInfoObservable.activatedAt = now - TimeInterval(minutes: Double(sensorData.minutesSinceStart))
                 self.sensorInfoObservable.expiresAt = now + TimeInterval(minutes: Double(sensorData.minutesLeft))
-                
+
                 self.sensorInfoObservable.sensorMinutesSinceStart = sensorData.minutesSinceStart
                 self.sensorInfoObservable.sensorMaxMinutesWearTime = sensorData.maxMinutesWearTime
 
                 self.sensorInfoObservable.sensorState = sensorData.state.description
                 self.sensorInfoObservable.sensorSerial = sensorData.serialNumber
-                
+
                 self.updateWarmupStateAndNotifyIfNeeded()
 
                 self.glucoseInfoObservable.checksum = String(sensorData.footerCrc.byteSwapped)
 
                 if let sensorEndTime = sensorData.sensorEndTime {
-                    self.sensorInfoObservable.sensorEndTime = self.dateFormatter.string(from: sensorEndTime )
+                    self.sensorInfoObservable.sensorEndTime = self.dateFormatter.string(from: sensorEndTime)
 
                 } else {
                     self.sensorInfoObservable.sensorEndTime = "Unknown or ended"
-
                 }
 
             } else if let bleData, let sensor = UserDefaults.standard.preSelectedSensor {
-                let aday = 86_400.0 // in seconds
+                let aday = 86400.0 // in seconds
                 var humanReadableSensorAge: String {
                     let days = TimeInterval(bleData.age * 60) / aday
                     return String(format: "%.2f", days) + " day(s)"
@@ -428,7 +414,7 @@ extension LibreTransmitterManagerV3 {
                 var maxMinutesWearTime: Int {
                     sensor.maxAge
                 }
-                
+
                 var minutesSinceStart: Int {
                     bleData.age
                 }
@@ -452,16 +438,16 @@ extension LibreTransmitterManagerV3 {
                     // after the sensor has been done a new measurement, so using Date() should be fine here
                     return Date().addingTimeInterval(TimeInterval(minutes: Double(minutesLeft)))
                 }
-                
+
                 self.sensorInfoObservable.sensorMinutesLeft = minutesLeft
                 self.sensorInfoObservable.sensorMinutesSinceStart = minutesSinceStart
-                
+
                 self.sensorInfoObservable.activatedAt = now - TimeInterval(minutes: Double(minutesSinceStart))
-                
+
                 if minutesLeft > 0 {
                     self.sensorInfoObservable.expiresAt = now + TimeInterval(minutes: Double(minutesLeft))
                 }
-                
+
                 self.sensorInfoObservable.sensorMaxMinutesWearTime = maxMinutesWearTime
 
                 self.sensorInfoObservable.sensorAge = humanReadableSensorAge
@@ -469,24 +455,25 @@ extension LibreTransmitterManagerV3 {
                 self.sensorInfoObservable.sensorState = "Operational"
                 self.sensorInfoObservable.sensorState = "Operational"
                 let family = SensorFamily.libre2
-                self.sensorInfoObservable.sensorSerial = SensorSerialNumber(withUID: sensor.uuid, sensorFamily: family)?.serialNumber ?? "-"
-                
+                self.sensorInfoObservable.sensorSerial = SensorSerialNumber(withUID: sensor.uuid, sensorFamily: family)?
+                    .serialNumber ?? "-"
+
                 self.updateWarmupStateAndNotifyIfNeeded()
 
                 if let mapping = UserDefaults.standard.calibrationMapping,
                    let calibration = self.calibrationData,
-                   mapping.uuid == sensor.uuid && calibration.isValidForFooterWithReverseCRCs ==  mapping.reverseFooterCRC {
+                   mapping.uuid == sensor.uuid,
+                   calibration.isValidForFooterWithReverseCRCs == mapping.reverseFooterCRC
+                {
                     self.glucoseInfoObservable.checksum = "\(mapping.reverseFooterCRC)"
                 }
 
                 if let sensorEndTime {
-                    self.sensorInfoObservable.sensorEndTime = self.dateFormatter.string(from: sensorEndTime )
+                    self.sensorInfoObservable.sensorEndTime = self.dateFormatter.string(from: sensorEndTime)
 
                 } else {
                     self.sensorInfoObservable.sensorEndTime = "Unknown or ended"
-
                 }
-
             }
 
             if let d = self.latestBackfill {
@@ -517,14 +504,14 @@ extension LibreTransmitterManagerV3 {
 
     func getStartDateForFilter() -> Date? {
         // We prefer to use local cached glucose value for the date to filter
-        // todo: fix this for ble packets
-        var startDate = self.latestBackfill?.startDate
+        // TODO: fix this for ble packets
+        var startDate = latestBackfill?.startDate
 
         //
         // but that might not be available when loop is restarted for example
         //
         if startDate == nil {
-            startDate = self.delegate.call { $0?.startDateToFilterNewData(for: self) }
+            startDate = delegate.call { $0?.startDateToFilterNewData(for: self) }
         }
 
         // add one second to startdate to make this an exclusive (non overlapping) match
@@ -533,21 +520,24 @@ extension LibreTransmitterManagerV3 {
 
     func glucosesToSamplesFilter(_ array: [LibreGlucose], startDate: Date?, calculateTrends: Bool = true) -> [NewGlucoseSample] {
         let glucoses = array.filter { $0.isStateValid }
-        
+
         let newest = glucoses.first
         let oldest = glucoses.last
-        
+
         var trend: GlucoseTrend?
-        
+
         if calculateTrends, let newest, let oldest, oldest != newest {
             trend = newest.GetGlucoseTrend(last: oldest)
-            logger.debug("creating trendarrow from glucoses: newest: \(String(describing:newest)) oldest: \(String(describing: oldest)) ")
+            logger
+                .debug(
+                    "creating trendarrow from glucoses: newest: \(String(describing: newest)) oldest: \(String(describing: oldest)) "
+                )
         } else {
             logger.debug("Not creating trendarrow for remote uploada")
             trend = .none
         }
         logger.debug("tried creating trendarrow using \(glucoses.count) elements for trend calc")
-        
+
         return glucoses
             .filterDateRange(startDate, nil)
             .compactMap {
@@ -560,22 +550,22 @@ extension LibreTransmitterManagerV3 {
                     isDisplayOnly: false,
                     wasUserEntered: false,
                     syncIdentifier: $0.syncId,
-                    device: self.proxy?.device)
+                    device: self.proxy?.device
+                )
             }
     }
 
     public var calibrationData: SensorData.CalibrationInfo? {
         KeychainManager.standard.getLibreNativeCalibrationData()
     }
-    
+
     public func getSmallImage() -> UIImage {
         proxy?.activePluginType?.smallImage ?? UIImage(named: "libresensor", in: Bundle.current, compatibleWith: nil)!
     }
 }
 
-
 extension LibreTransmitterManagerV3: DisplayGlucoseUnitObserver {
     public func unitDidChange(to displayGlucoseUnit: HKUnit) {
-        self.alertsUnitPreference.unitDidChange(to: displayGlucoseUnit)
+        alertsUnitPreference.unitDidChange(to: displayGlucoseUnit)
     }
 }

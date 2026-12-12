@@ -4,9 +4,8 @@
 //
 //  Created by Reimar Metzen on 06.07.21.
 //
-import Foundation
 import Combine
-
+import Foundation
 
 public class SensorPairingInfo: ObservableObject, Codable {
     @Published public var uuid: Data
@@ -169,6 +168,26 @@ public protocol SensorPairingProtocol: AnyObject {
     var errorPublisher: AnyPublisher<Error, Never> { get }
     var phasePublisher: AnyPublisher<SensorPairingPhase, Never> { get }
     func pairSensor() throws
+}
+
+/// Last NFC identification lines, included in DeviceManager / issue-report dumps
+/// so a user can share pairing diagnostics from Trio without Mac Console.
+enum Libre2NFCPairingDiagnostics {
+    static let storageKey = "com.loopkit.libre2.last-nfc-pairing-log"
+    private static let maximumLines = 50
+
+    static func record(_ message: String) {
+        var lines = UserDefaults.standard.stringArray(forKey: storageKey) ?? []
+        lines.append("\(ISO8601DateFormatter().string(from: Date())) \(message)")
+        if lines.count > maximumLines {
+            lines.removeFirst(lines.count - maximumLines)
+        }
+        UserDefaults.standard.set(lines, forKey: storageKey)
+    }
+
+    static var dump: String {
+        (UserDefaults.standard.stringArray(forKey: storageKey) ?? []).joined(separator: "\n")
+    }
 }
 
 /// Short-lived bridge between NFC activation and the first authoritative BLE age.

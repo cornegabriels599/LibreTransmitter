@@ -106,19 +106,50 @@ public enum SensorType: String, CustomStringConvertible {
     case unknown      = "Libre"
 
     public init(patchInfo: Data) {
+        guard !patchInfo.isEmpty else {
+            self = .unknown
+            return
+        }
+
         switch patchInfo[0] {
-        case 0xDF, 0xA2: self = .libre1
-        case 0xE5, 0xE6: self = .libreUS14day
-        case 0x70: self = .libreProH
-        case 0xC5, 0x9D, 0xC6, 0x7F: self = .libre2
-        case 0x76: self = patchInfo[3] == 0x02 ? .libre2US : patchInfo[3] == 0x04 ? .libre2CA : patchInfo[2] >> 4 == 7 ? .libreSense : .unknown
+        case 0xDF, 0xA2:
+            self = .libre1
+        case 0xE5, 0xE6:
+            self = .libreUS14day
+        case 0x70:
+            self = .libreProH
+        // EU Libre 2 / 2 Plus (same NFC+BLE crypto). 0x7F is mid-2025 EU 2/2+.
+        case 0xC5, 0x9D, 0xC6, 0x7F:
+            self = .libre2
+        case 0x76:
+            self = patchInfo.count > 3 && patchInfo[3] == 0x02 ? .libre2US
+                : patchInfo.count > 3 && patchInfo[3] == 0x04 ? .libre2CA
+                : patchInfo.count > 2 && patchInfo[2] >> 4 == 7 ? .libreSense
+                : .unknown
+        case 0x2C:
+            // Gen2 US Libre 2 Plus — not the EU Libre 2 Direct protocol.
+            self = .libre2US
         default:
             if patchInfo.count == 24 {
                 self = .libre3
+            } else if Self.isEuropeanLibre2Direct(patchInfo) {
+                self = .libre2
             } else {
                 self = .unknown
             }
         }
+    }
+
+    /// Newer EU Libre 2 / 2 Plus lots can use a first patch-info byte that is not
+    /// yet in the C5/9D/C6/7F list. Those sensors still advertise family 3 and
+    /// security generation 1 (generation nibble < 9), which is the protocol this
+    /// client implements. US/CA (region 2/4) and Gen2 (generation ≥ 9) stay out.
+    public static func isEuropeanLibre2Direct(_ patchInfo: Data) -> Bool {
+        guard patchInfo.count >= 6 else { return false }
+        let family = patchInfo[2] >> 4
+        let generation = patchInfo[2] & 0x0F
+        let region = patchInfo[3]
+        return family == 3 && generation < 9 && region != 0x02 && region != 0x04
     }
 
     public var description: String { self.rawValue }
