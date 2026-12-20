@@ -158,6 +158,7 @@ open class LibreTransmitterManagerV3: CGMManager, LibreTransmitterDelegate {
             "SensorData: \(getPersistedSensorDataForDebug())",
             "providesBLEHeartbeat: \(providesBLEHeartbeat)",
             "Metainfo::\n\(AppMetaData.allProperties)",
+            "Last NFC pairing:\n\(Libre2NFCPairingDiagnostics.dump)",
             ""
         ].joined(separator: "\n")
     }
@@ -231,6 +232,7 @@ open class LibreTransmitterManagerV3: CGMManager, LibreTransmitterDelegate {
         logger.debug("LibreTransmitterManager will be created now")
 
         if isDeviceSelected {
+            publishPendingLibre2ActivationIfAvailable()
             establishProxy()
         }
     }
@@ -246,6 +248,20 @@ open class LibreTransmitterManagerV3: CGMManager, LibreTransmitterDelegate {
         sensorInfoObservable = SensorInfo()
         glucoseInfoObservable = GlucoseInfo()
         
+    }
+
+    /// Publishes a confirmed NFC activation while BLE is still reconnecting.
+    /// The first BLE packet always replaces this estimate with sensor-reported age.
+    public func publishPendingLibre2ActivationIfAvailable() {
+        guard let sensor = UserDefaults.standard.preSelectedSensor,
+              let activatedAt = PendingLibre2ActivationStore().activationDate(for: sensor.uuid)
+        else { return }
+
+        let elapsedMinutes = max(Int(Date().timeIntervalSince(activatedAt) / 60), 0)
+        sensorInfoObservable.activatedAt = activatedAt
+        sensorInfoObservable.sensorMinutesSinceStart = elapsedMinutes
+        sensorInfoObservable.updateWarmupState()
+        logger.info("Published UID-scoped pending Libre 2 activation for warmup display")
     }
 
     public func disconnect() {
@@ -300,7 +316,11 @@ open class LibreTransmitterManagerV3: CGMManager, LibreTransmitterDelegate {
         #if targetEnvironment(simulator)
         return SimulatedSensorPairingService()
         #else
-        return SensorPairingService()
+        let service = SensorPairingService()
+        service.deviceLogHandler = { [weak self] message in
+            self?.logDeviceCommunication(message, type: .connection)
+        }
+        return service
         #endif
     }
 
@@ -393,6 +413,7 @@ extension LibreTransmitterManagerV3 {
 
                 self.sensorInfoObservable.sensorState = sensorData.state.description
                 self.sensorInfoObservable.sensorSerial = sensorData.serialNumber
+                self.updateWarmupStateAndNotifyIfNeeded()
 
                 self.glucoseInfoObservable.checksum = String(sensorData.footerCrc.byteSwapped)
 
@@ -440,7 +461,8 @@ extension LibreTransmitterManagerV3 {
                 }
                 
                 self.sensorInfoObservable.sensorMinutesLeft = minutesLeft
-                self.sensorInfoObservable.sensorMinutesSinceStart = minutesLeft
+                self.sensorInfoObservable.sensorMinutesSinceStart = minutesSinceStart
+                self.updateWarmupStateAndNotifyIfNeeded()
                 
                 self.sensorInfoObservable.activatedAt = now - TimeInterval(minutes: Double(minutesSinceStart))
                 
@@ -452,8 +474,7 @@ extension LibreTransmitterManagerV3 {
 
                 self.sensorInfoObservable.sensorAge = humanReadableSensorAge
                 self.sensorInfoObservable.sensorAgeLeft = humanReadableTimeLeft
-                self.sensorInfoObservable.sensorState = "Operational"
-                self.sensorInfoObservable.sensorState = "Operational"
+                self.sensorInfoObservable.sensorState = self.sensorInfoObservable.isInWarmup ? "Warming up" : "Operational"
                 // The serial number starts with the product family, patchInfo[2]'s high nibble
                 let family = sensor.patchInfo.count > 2 ? SensorFamily(rawValue: Int(sensor.patchInfo[2] >> 4)) ?? .libre2 : .libre2
                 self.sensorInfoObservable.sensorSerial = SensorSerialNumber(withUID: sensor.uuid, sensorFamily: family)?.serialNumber ?? "-"
@@ -474,6 +495,14 @@ extension LibreTransmitterManagerV3 {
 
             }
 
+            if self.sensorInfoObservable.isInWarmup {
+                self.glucoseInfoObservable.glucose = nil
+                self.glucoseInfoObservable.date = nil
+                self.glucoseInfoObservable.prediction = nil
+                self.glucoseInfoObservable.predictionDate = nil
+                return
+            }
+
             if let d = self.latestBackfill {
                 self.logger.debug("will set glucoseInfoObservable")
                 self.glucoseInfoObservable.glucose = d.quantity
@@ -488,6 +517,14 @@ extension LibreTransmitterManagerV3 {
                 self.glucoseInfoObservable.prediction = nil
                 self.glucoseInfoObservable.predictionDate = nil
             }
+        }
+    }
+
+    private func updateWarmupStateAndNotifyIfNeeded() {
+        let wasInWarmup = sensorInfoObservable.isInWarmup
+        sensorInfoObservable.updateWarmupState()
+        if wasInWarmup && !sensorInfoObservable.isInWarmup {
+            NotificationHelper.sendWarmupCompleteNotification()
         }
     }
 

@@ -124,7 +124,15 @@ extension LibreTransmitterManagerV3 {
         }
 
 
-        verifySensorChange(for: sensor.uuid, activatedAt: Date() - TimeInterval(minutes: Double(bleData.age)))
+        let sensorStart = now - TimeInterval(minutes: Double(bleData.age))
+        PendingLibre2ActivationStore().reconcile(sensorUID: sensor.uuid, authoritativeActivatedAt: sensorStart)
+        verifySensorChange(for: sensor.uuid, activatedAt: sensorStart)
+        // Do not update prediction, cache, or backfill during the warmup interval.
+        guard !SensorInfo.isInWarmup(sensorMinutesSinceStart: bleData.age) else {
+            setObservables(sensorData: nil, bleData: bleData, metaData: Device)
+            delegateQueue.async { self.cgmManagerDelegate?.cgmManager(self, hasNew: .noData) }
+            return
+        }
            
         
 

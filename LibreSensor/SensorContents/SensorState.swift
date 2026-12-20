@@ -66,4 +66,27 @@ public enum SensorState {
             return "Unknown sensor state"
         }
     }
+
+    /// Factory sensors stay `.notYetStarted` for a few seconds after the
+    /// NFC activate command. BLE streaming can start once the FRAM shows
+    /// starting or ready.
+    public var isReadyToEnableLibre2Streaming: Bool {
+        switch self {
+        case .starting, .ready:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Keep the same NFC session and reread FRAM instead of failing the
+    /// pairing sheet with "Could not confirm the Libre 2 sensor state".
+    public var shouldRetryLibre2ActivationConfirmation: Bool {
+        switch self {
+        case .notYetStarted, .unknown:
+            return true
+        default:
+            return false
+        }
+    }
 }

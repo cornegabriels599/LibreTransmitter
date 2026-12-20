@@ -8,6 +8,8 @@
 
 import Foundation
 public class SensorInfo: ObservableObject, Equatable, Hashable {
+    public init() {}
+
     @Published public var sensorAge = ""
     @Published public var sensorAgeLeft = ""
     @Published public var sensorEndTime = ""
@@ -20,6 +22,32 @@ public class SensorInfo: ObservableObject, Equatable, Hashable {
     
     @Published public var activatedAt : Date?
     @Published public var expiresAt : Date?
+    
+    // MARK: - Warmup state
+    public static let warmupDurationMinutes: Int = 60
+    @Published public var isInWarmup: Bool = false
+    @Published public var warmupMinutesRemaining: Int = 0
+
+    public static func warmupMinutesRemaining(sensorMinutesSinceStart: Int) -> Int {
+        max(warmupDurationMinutes - max(sensorMinutesSinceStart, 0), 0)
+    }
+
+    public static func isInWarmup(sensorMinutesSinceStart: Int) -> Bool {
+        warmupMinutesRemaining(sensorMinutesSinceStart: sensorMinutesSinceStart) > 0
+    }
+    
+    public var warmupProgress: Double {
+        guard isInWarmup else { return 1.0 }
+        let elapsed = Double(Self.warmupDurationMinutes - warmupMinutesRemaining)
+        return min(max(elapsed / Double(Self.warmupDurationMinutes), 0), 1.0)
+    }
+    
+    public func updateWarmupState() {
+        warmupMinutesRemaining = Self.warmupMinutesRemaining(
+            sensorMinutesSinceStart: sensorMinutesSinceStart
+        )
+        isInWarmup = warmupMinutesRemaining > 0
+    }
     
     public func calculateProgress() -> Double {
         let minutesLeft = Double(self.sensorMinutesLeft)
@@ -67,7 +95,8 @@ public class SensorInfo: ObservableObject, Equatable, Hashable {
     public static func == (lhs: SensorInfo, rhs: SensorInfo) -> Bool {
          lhs.sensorAge == rhs.sensorAge && lhs.sensorAgeLeft == rhs.sensorAgeLeft &&
          lhs.sensorEndTime == rhs.sensorEndTime && lhs.sensorState == rhs.sensorState &&
-         lhs.sensorSerial == rhs.sensorSerial
+         lhs.sensorSerial == rhs.sensorSerial && lhs.isInWarmup == rhs.isInWarmup &&
+         lhs.warmupMinutesRemaining == rhs.warmupMinutesRemaining
 
      }
 

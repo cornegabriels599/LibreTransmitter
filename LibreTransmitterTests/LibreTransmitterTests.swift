@@ -356,4 +356,67 @@ class LibreTransmitterTests: XCTestCase {
         XCTAssertEqual(error.localizedDescription, "Wrong sensor type detected (patch info: 123456789ABC)")
     }
 
+
+    // Custom activation flow regression coverage. These are unit tests, not a physical NFC test.
+    func testCustomActivationIsRestrictedToCompatibleEuropeanGen1() {
+        let euGen1 = Data([0x84, 0x0E, 0x30, 0x01, 0, 0])
+        let euGen2 = Data([0x7F, 0x0E, 0x3A, 0x01, 0, 0])
+        let nonEU = Data([0x84, 0x0E, 0x30, 0x02, 0, 0])
+        XCTAssertTrue(SensorPairingService.supportsAutomaticActivation(patchInfo: euGen1))
+        XCTAssertFalse(SensorPairingService.supportsAutomaticActivation(patchInfo: euGen2))
+        XCTAssertFalse(SensorPairingService.supportsAutomaticActivation(patchInfo: nonEU))
+        XCTAssertFalse(SensorPairingService.supportsAutomaticActivation(patchInfo: Data()))
+    }
+
+    func testCustomActivationRetriesInSameSession() {
+        var flow = Libre2ActivationStateMachine(maximumRetries: 4)
+        XCTAssertEqual(flow.apply(.sensorNotYetStarted), .activating)
+        XCTAssertEqual(flow.apply(.activationAccepted), .activationAccepted)
+        XCTAssertEqual(flow.apply(.transientReadFailure), .retrying(attempt: 1))
+        XCTAssertEqual(flow.apply(.transientReadFailure), .retrying(attempt: 2))
+        XCTAssertEqual(flow.apply(.confirmationSucceeded), .confirmed)
+    }
+
+    func testCustomActivationRescanOnlyAfterSessionLossOrExhaustion() {
+        var flow = Libre2ActivationStateMachine(maximumRetries: 4)
+        _ = flow.apply(.sensorNotYetStarted)
+        _ = flow.apply(.activationAccepted)
+        for attempt in 1...4 {
+            XCTAssertEqual(flow.apply(.transientReadFailure), .retrying(attempt: attempt))
+        }
+        XCTAssertEqual(flow.apply(.retriesExhausted), .scanAgain)
+        var lost = Libre2ActivationStateMachine(maximumRetries: 4)
+        _ = lost.apply(.sensorNotYetStarted)
+        _ = lost.apply(.activationAccepted)
+        XCTAssertEqual(lost.apply(.sessionLost), .scanAgain)
+    }
+
+    func testCustomWarmupBoundaryAndActivationIdentity() {
+        XCTAssertEqual(SensorInfo.warmupMinutesRemaining(sensorMinutesSinceStart: 0), 60)
+        XCTAssertTrue(SensorInfo.isInWarmup(sensorMinutesSinceStart: 59))
+        XCTAssertFalse(SensorInfo.isInWarmup(sensorMinutesSinceStart: 60))
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let uid = Data(repeating: 1, count: 8)
+        let record = PendingLibre2Activation(sensorUID: uid, activatedAt: start)
+        XCTAssertTrue(record.isValid(for: uid, at: start.addingTimeInterval(30 * 60)))
+        XCTAssertFalse(record.isValid(for: Data(repeating: 2, count: 8), at: start))
+        XCTAssertFalse(record.isValid(for: uid, at: start.addingTimeInterval(PendingLibre2Activation.maximumLifetime)))
+    }
+
+    func testCustomPairingPatchInfoPreservesValidEightByteReply() {
+        let patch = Data([0xA1, 0x0E, 0x30, 0x01, 0, 0, 0, 0])
+        XCTAssertEqual(SensorPairingService.normalizedPatchInfo(patch), patch)
+        XCTAssertEqual(SensorPairingService.normalizedPatchInfo(Data([0x00]) + patch), patch)
+    }
+
+    func testCustomPairingInfoRoundTripsBothCredentialAndActivationFields() throws {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let info = SensorPairingInfo(keyIndex: 2, streamingAuthData: Data([1, 2, 3]), activatedAt: date)
+        let decoded = try JSONDecoder().decode(SensorPairingInfo.self, from: JSONEncoder().encode(info))
+        XCTAssertEqual(decoded.keyIndex, 2)
+        XCTAssertEqual(decoded.streamingAuthData, Data([1, 2, 3]))
+        XCTAssertEqual(decoded.activatedAt, date)
+    }
+
 }
+
