@@ -4,8 +4,9 @@
 //
 //  Created by Reimar Metzen on 06.07.21.
 //
-import Combine
 import Foundation
+import Combine
+
 
 public class SensorPairingInfo: ObservableObject, Codable {
     @Published public var uuid: Data
@@ -13,16 +14,18 @@ public class SensorPairingInfo: ObservableObject, Codable {
     @Published public var fram: Data
     @Published public var streamingEnabled: Bool
 
-    @Published public var sensorName: String? = nil
-    @Published public var macAddress: String? = nil
-    /// Confirmed NFC activation time. BLE sensor age replaces this estimate
-    /// as soon as the first packet arrives.
+    @Published public var sensorName : String? = nil
+    @Published public var macAddress : String? = nil
+
     @Published public var activatedAt: Date?
 
-    enum CodingKeys: CodingKey {
-        case uuid, patchInfo, fram, streamingEnabled, sensorName, macAddress, activatedAt
-    }
+    // Gen2-only NFC credentials; nil for generation 1. See `Sensor`.
+    @Published public var keyIndex : Int? = nil
+    @Published public var streamingAuthData : Data? = nil
 
+    enum CodingKeys: CodingKey {
+        case uuid, patchInfo, fram, streamingEnabled, sensorName, macAddress, keyIndex, streamingAuthData, activatedAt
+    }
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
 
@@ -33,8 +36,9 @@ public class SensorPairingInfo: ObservableObject, Codable {
         try container.encode(sensorName, forKey: .sensorName)
         try container.encode(macAddress, forKey: .macAddress)
         try container.encodeIfPresent(activatedAt, forKey: .activatedAt)
+        try container.encodeIfPresent(keyIndex, forKey: .keyIndex)
+        try container.encodeIfPresent(streamingAuthData, forKey: .streamingAuthData)
     }
-
     public required init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
 
@@ -46,45 +50,57 @@ public class SensorPairingInfo: ObservableObject, Codable {
         sensorName = try container.decode(String?.self, forKey: .sensorName)
         macAddress = try container.decode(String?.self, forKey: .macAddress)
         activatedAt = try container.decodeIfPresent(Date.self, forKey: .activatedAt)
+        keyIndex = try container.decodeIfPresent(Int.self, forKey: .keyIndex)
+        streamingAuthData = try container.decodeIfPresent(Data.self, forKey: .streamingAuthData)
     }
 
-    public init(
-        uuid: Data = Data(),
-        patchInfo: Data = Data(),
-        fram: Data = Data(),
-        streamingEnabled: Bool = false,
-        sensorName: String? = nil,
-        macAddress: String? = nil,
-        activatedAt: Date? = nil
-    ) {
+
+    public init(uuid: Data=Data(), patchInfo: Data=Data(), fram: Data=Data(), streamingEnabled: Bool = false, sensorName: String? = nil, macAddress: String? = nil, keyIndex: Int? = nil, streamingAuthData: Data? = nil, activatedAt: Date? = nil ) {
         self.uuid = uuid
         self.patchInfo = patchInfo
         self.fram = fram
         self.streamingEnabled = streamingEnabled
         self.sensorName = sensorName
         self.macAddress = macAddress
+        self.keyIndex = keyIndex
+        self.streamingAuthData = streamingAuthData
         self.activatedAt = activatedAt
     }
 
     public var sensorData: SensorData? {
-        SensorData(bytes: [UInt8](fram))
+        SensorData(bytes: [UInt8](self.fram))
     }
 
     public var calibrationData: SensorData.CalibrationInfo? {
         sensorData?.calibrationData
     }
-
+    
     public var description: String {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = .prettyPrinted
+            encoder.outputFormatting = .prettyPrinted
 
-        do {
-            let data = try encoder.encode(self) // convert user to json data here
-            return String(data: data, encoding: .utf8)! // print to console
-        } catch {
-            return "SensorPairingInfoError"
-        }
+            do {
+                let data = try encoder.encode(self)  //convert user to json data here
+                return String(data: data, encoding: .utf8)!   //print to console
+            } catch {
+                return "SensorPairingInfoError"
+            }
     }
+
+}
+
+public protocol SensorPairingProtocol: AnyObject {
+    var onCancel: (() -> Void)? { get set }
+    var publisher: AnyPublisher<SensorPairingInfo, Never> { get }
+    /// Errors raised while the scan is running, after `pairSensor()` has returned.
+    var errorPublisher: AnyPublisher<Error, Never> { get }
+    var phasePublisher: AnyPublisher<SensorPairingPhase, Never> { get }
+    func pairSensor() throws
+}
+
+public extension SensorPairingProtocol {
+    var errorPublisher: AnyPublisher<Error, Never> { Empty().eraseToAnyPublisher() }
+    var phasePublisher: AnyPublisher<SensorPairingPhase, Never> { Empty().eraseToAnyPublisher() }
 }
 
 public enum SensorPairingPhase: Equatable {
@@ -160,14 +176,6 @@ public struct Libre2ActivationStateMachine {
         }
         return state
     }
-}
-
-public protocol SensorPairingProtocol: AnyObject {
-    var onCancel: (() -> Void)? { get set }
-    var publisher: AnyPublisher<SensorPairingInfo, Never> { get }
-    var errorPublisher: AnyPublisher<Error, Never> { get }
-    var phasePublisher: AnyPublisher<SensorPairingPhase, Never> { get }
-    func pairSensor() throws
 }
 
 /// Last NFC identification lines, included in DeviceManager / issue-report dumps

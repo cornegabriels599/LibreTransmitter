@@ -31,10 +31,10 @@ struct Libre2DirectSetup: View {
         do {
             try pairingService.pairSensor()
         } catch {
-            let message = (error as? LocalizedError)?.recoverySuggestion ?? error.localizedDescription
-            presentableStatus = StatusMessage(title: error.localizedDescription, message: message)
+            present(error)
         }
     }
+
 
     func receivePairingInfo(_ info: SensorPairingInfo) {
         pairingInfo = info
@@ -43,7 +43,11 @@ struct Libre2DirectSetup: View {
         showPairingInfo = true
 
         // calibrationdata must always be extracted from the full nfc scan
-        if let calibrationData = info.calibrationData {
+        guard let calibrationData = info.calibrationData else {
+            present(PairingError.noSensorData)
+            return
+        }
+        do {
             do {
                 try KeychainManager.standard.setLibreNativeCalibrationData(calibrationData)
             } catch {
@@ -68,7 +72,9 @@ struct Libre2DirectSetup: View {
             patchInfo: info.patchInfo,
             maxAge: max,
             sensorName: info.sensorName,
-            macAddress: info.macAddress
+            macAddress: info.macAddress,
+            keyIndex: info.keyIndex,
+            streamingAuthData: info.streamingAuthData
         )
         PendingLibre2ActivationStore().clearIfDifferentSensor(from: info.uuid)
         UserDefaults.standard.preSelectedSensor = sensor
@@ -82,10 +88,17 @@ struct Libre2DirectSetup: View {
         NotificationHelper.sendLibre2DirectFinishedSetupNotifcation()
     }
 
-    func receivePairingError(_ error: Error) {
+    private func present(_ error: Error) {
         isPairing = false
         let message = (error as? LocalizedError)?.recoverySuggestion ?? error.localizedDescription
         presentableStatus = StatusMessage(title: error.localizedDescription, message: message)
+    }
+
+    func receivePairingError(_ error: Error) {
+        isPairing = false
+        #if !targetEnvironment(simulator)
+        present(error)
+        #endif
     }
 
     var pairingLabel: String {
@@ -114,10 +127,13 @@ struct Libre2DirectSetup: View {
         GuidePage(content: {
             VStack {
                 getLeadingImage()
+                #if targetEnvironment(simulator)
+                SimulatorPairingNotice(pairingService: pairingService)
+                #endif
                 HStack {
                     InstructionList(instructions: [
                         LocalizedString(
-                            "A new sensor is activated automatically when you scan it with NFC.",
+                            "Compatible first-generation European Libre 2 sensors can activate during NFC pairing. Other sensors, including Gen 2, should be activated and warmed up first.",
                             comment: "Label text for step 1 of libre2 setup"
                         ),
                         LocalizedString(

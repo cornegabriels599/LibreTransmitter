@@ -6,7 +6,7 @@ import os.log
 public enum PairingError: Error {
     case noTagInfo
     case noSensorData
-    case wrongSensorType
+    case wrongSensorType(patchInfo: Data)
     case decryptionError
     case noPatchInfo
     case nfcNotSupported
@@ -16,6 +16,11 @@ public enum PairingError: Error {
     case streamingEnableFailed
     case sensorActivatedScanAgain
     case unexpectedSensorState
+    case gen2CredentialsUnavailable
+    case gen2KeysUnavailable
+    case gen2KeysRejected
+    case readInterrupted
+    case activationRequiresCompatibleSensor
 }
 
 extension PairingError: LocalizedError {
@@ -25,8 +30,9 @@ extension PairingError: LocalizedError {
             return LocalizedString("Could not get tag info", comment: "error description for PairingError.noTagInfo")
         case .noSensorData:
             return LocalizedString("Could not get sensor data", comment: "error description for PairingError.noSensorData")
-        case .wrongSensorType:
-            return LocalizedString("Wrong sensor type detected", comment: "error description for PairingError.wrongSensorType")
+        case .wrongSensorType(let patchInfo):
+            let message = LocalizedString("Wrong sensor type detected", comment: "error description for PairingError.wrongSensorType")
+            return "\(message) (patch info: \(patchInfo.hexEncodedString().uppercased()))"
         case .decryptionError:
             return LocalizedString(
                 "Could not decrypt sensor contents",
@@ -61,6 +67,16 @@ extension PairingError: LocalizedError {
                 "Sensor activated; scan again to finish setup",
                 comment: "partial success after Libre 2 activation"
             )
+        case .gen2CredentialsUnavailable:
+            return LocalizedString("Could not read streaming credentials from this sensor", comment: "error description for PairingError.gen2CredentialsUnavailable")
+        case .gen2KeysUnavailable:
+            return LocalizedString("Libre 2 Gen 2 keys not downloaded", comment: "error description for PairingError.gen2KeysUnavailable")
+        case .gen2KeysRejected:
+            return LocalizedString("The downloaded Libre 2 Gen 2 keys failed their integrity check", comment: "error description for PairingError.gen2KeysRejected")
+        case .readInterrupted:
+            return LocalizedString("The sensor scan was interrupted", comment: "error description for PairingError.readInterrupted")
+        case .activationRequiresCompatibleSensor:
+            return LocalizedString("Activate this sensor using the manufacturer’s app or reader before pairing", comment: "New sensor activation only supported for compatible EU first-generation sensors")
         case .unexpectedSensorState:
             return LocalizedString(
                 "Unexpected Libre 2 sensor state",
@@ -76,6 +92,14 @@ extension PairingError: LocalizedError {
                 "Your phone or app is not enabled for NFC communications, which is needed to pair to libre2 sensors",
                 comment: "Recovery suggestion for PairingError.nfcNotSupported"
             )
+        case .gen2CredentialsUnavailable:
+            return LocalizedString("This sensor uses a newer security generation that is not fully supported yet", comment: "Recovery suggestion for PairingError.gen2CredentialsUnavailable")
+        case .gen2KeysUnavailable:
+            return LocalizedString("This phone needs to download the Libre 2 Gen 2 keys once before it can pair this sensor. Connect to Wi-Fi or cellular data and scan again. Your sensor is not affected.", comment: "Recovery suggestion for PairingError.gen2KeysUnavailable")
+        case .gen2KeysRejected:
+            return LocalizedString("Nothing was installed. Try again on a different network, and report it if it keeps failing", comment: "Recovery suggestion for PairingError.gen2KeysRejected")
+        case .readInterrupted:
+            return LocalizedString("Hold the top of your phone still against the sensor until the scan finishes, and try again", comment: "Recovery suggestion for PairingError.readInterrupted")
         default:
             return nil
         }
@@ -151,13 +175,14 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
         phaseSubject.eraseToAnyPublisher()
     }
 
-    private func sendError(_ error: Error) {
+    func sendError(_ error: Error) {
         DispatchQueue.main.async { [weak self] in
             self?.errorSubject.send(error)
         }
     }
 
-    private func sendUpdate(_ info: SensorPairingInfo) {
+    func sendUpdate(_ info: SensorPairingInfo) {
+        pairingCompleted = true
         DispatchQueue.main.async { [weak self] in
             self?.readingsSubject.send(info)
         }
@@ -174,7 +199,9 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
         sendPhase(.scanning, event: "session_active")
     }
 
-    public func tagReaderSession(_: NFCTagReaderSession, didInvalidateWithError error: Error) {
+    public func tagReaderSession(_ session: NFCTagReaderSession, didInvalidateWithError error: Error) {
+        guard self.session === session else { return }
+        self.session = nil
         if activationConfirmed, !pairingCompleted, !terminalErrorSent {
             activationStateMachine.apply(.sessionLost)
             terminalErrorSent = true
@@ -183,7 +210,7 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
         }
         if let error = error as? NFCReaderError, error.code != .readerSessionInvalidationErrorUserCanceled {
             logNFC("phase=session event=invalidated code=\(error.code.rawValue)")
-            if !terminalErrorSent {
+            if !terminalErrorSent && !pairingCompleted {
                 terminalErrorSent = true
                 sendError(error)
             }
@@ -193,6 +220,7 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
     }
 
     public func tagReaderSession(_ session: NFCTagReaderSession, didDetect tags: [NFCTag]) {
+        guard self.session === session, !terminalErrorSent else { return }
         guard !isHandlingTag else {
             logNFC("phase=scanning event=duplicate_tag_ignored")
             return
@@ -223,20 +251,26 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
                     }
 
                     self.readPatchInfo(tag: tag, attempt: 1) { patchResult in
+                        guard self.session === session, !self.terminalErrorSent else { return }
                         switch patchResult {
                         case let .failure(error):
                             self.retryIdentificationOrFail(session: session, error: error)
                         case let .success(patchInfo):
+                            // New security generation must take the official authenticated route.
+                            if (try? Libre2Gen2.securityGeneration(patchInfo: [UInt8](patchInfo))) == 2 {
+                                self.pairGen2(session: session, tag: tag, sensorUID: sensorUID, patchInfo: patchInfo)
+                                return
+                            }
                             let sensorType = SensorType(patchInfo: patchInfo)
                             self.logNFC(
                                 "phase=identification event=patch_info hex=\(patchInfo.hex) type=\(sensorType)"
                             )
 
-                            guard sensorType == .libre2 else {
+                            guard sensorType == .libre2, SensorType.isFirstGenerationLibre2(patchInfo) else {
                                 self.logNFC(
                                     "phase=identification event=rejected_sensor type=\(sensorType) hex=\(patchInfo.hex)"
                                 )
-                                self.failPairing(session: session, error: .wrongSensorType)
+                                self.failPairing(session: session, error: .wrongSensorType(patchInfo: patchInfo))
                                 return
                             }
 
@@ -244,6 +278,7 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
                             self
                                 .readSensorData(tag: tag, sensorUID: sensorUID, patchInfo: patchInfo,
                                                 sensorType: sensorType) { initialResult in
+                                    guard self.session === session, !self.terminalErrorSent else { return }
                                     switch initialResult {
                                     case let .failure(error):
                                         self.retryIdentificationOrFail(session: session, error: error)
@@ -282,11 +317,13 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
             sensorType: sensorType,
             sensorData: initialSensorData
         ) { preparedResult in
+            guard self.session === session, !self.terminalErrorSent else { return }
             switch preparedResult {
             case let .failure(error):
                 self.failPairing(session: session, error: error)
             case let .success(preparedSensorData):
                 self.enableStreaming(tag: tag, sensorUID: sensorUID, patchInfo: patchInfo) { streamingResult in
+                    guard self.session === session, !self.terminalErrorSent else { return }
                     switch streamingResult {
                     case let .failure(error):
                         self.failPairing(session: session, error: error)
@@ -308,6 +345,11 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
         }
     }
 
+    static func supportsAutomaticActivation(patchInfo: Data) -> Bool {
+        (patchInfo.count == 6 || patchInfo.count == 8) &&
+            SensorType.isFirstGenerationLibre2(patchInfo) && SensorRegion(patchInfo: patchInfo) == .european
+    }
+
     private func prepareSensorForStreaming(
         tag: NFCISO15693Tag,
         session: NFCTagReaderSession,
@@ -319,6 +361,11 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
     ) {
         switch sensorData.state {
         case .notYetStarted:
+            // Do not extend the custom state-changing NFC operation to new regions or Gen2.
+            guard Self.supportsAutomaticActivation(patchInfo: patchInfo) else {
+                completion(.failure(.activationRequiresCompatibleSensor))
+                return
+            }
             activationStateMachine.apply(.sensorNotYetStarted)
             sendPhase(.activating, event: "activation_required")
             sendSubcommand(.activate, tag: tag, sensorUID: sensorUID, patchInfo: patchInfo) { result in
@@ -377,6 +424,7 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
         completion: @escaping (Result<SensorData, PairingError>) -> Void
     ) {
         let maximumAttempts = Self.maximumPostActivationAttempts
+        guard self.session === session, !terminalErrorSent else { return }
         guard attempt <= maximumAttempts else {
             activationStateMachine.apply(.retriesExhausted)
             sendPhase(.activatedScanAgain, event: "restart_retry_exhausted")
@@ -387,7 +435,9 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
         sendPhase(.sensorRestart(attempt: attempt, maximumAttempts: maximumAttempts), event: "retry_scheduled")
         let delay = Self.postActivationBackoff[min(attempt - 1, Self.postActivationBackoff.count - 1)]
         nfcQueue.asyncAfter(deadline: .now() + delay) {
+            guard self.session === session, !self.terminalErrorSent else { return }
             session.connect(to: .iso15693(tag)) { connectionError in
+                guard self.session === session, !self.terminalErrorSent else { return }
                 if let connectionError {
                     self.activationStateMachine.apply(.transientReadFailure)
                     self
@@ -413,6 +463,7 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
                     patchInfo: patchInfo,
                     sensorType: sensorType
                 ) { rereadResult in
+                    guard self.session === session, !self.terminalErrorSent else { return }
                     switch rereadResult {
                     case let .failure(error):
                         self.activationStateMachine.apply(.transientReadFailure)
@@ -528,7 +579,7 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
                 "phase=identification event=patch_info_read attempt=\(attempt) length=\(response.count) hex=\(response.hex) normalized=\(patchInfo.hex)"
             )
 
-            guard patchInfo.count >= 6 else {
+            guard patchInfo.count == 6 || patchInfo.count == 8 else {
                 self.logNFC(
                     "phase=identification event=patch_info_too_short attempt=\(attempt) length=\(patchInfo.count) hex=\(patchInfo.hex)"
                 )
@@ -566,7 +617,7 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
 
     /// iOS sometimes prepends a status/command byte (0x00 or 0xA1) to the 6-byte patch info.
     static func normalizedPatchInfo(_ response: Data) -> Data {
-        if response.count > 6, response[0] == 0x00 || response[0] == 0xA1 {
+        if (response.count == 7 || response.count == 9), (response[0] == 0x00 || response[0] == 0xA1) {
             return Data(response.dropFirst())
         }
         return response
@@ -606,8 +657,7 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
                 }
 
                 do {
-                    let decryptedBytes = try Libre2.decryptFRAM(
-                        type: sensorType,
+                    let decryptedBytes = try Libre2.decryptCheckedFRAM(
                         id: [UInt8](sensorUID),
                         info: patchInfo,
                         data: [UInt8](fram)
@@ -654,6 +704,10 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
                     return
                 }
 
+                guard blockArray.count == blockCount, blockArray.allSatisfy({ $0.count == 8 }) else {
+                    completion(.failure(PairingError.noSensorData))
+                    return
+                }
                 for j in 0 ..< blockArray.count where startBlock + j < dataArray.count {
                     dataArray[startBlock + j] = blockArray[j]
                 }
@@ -706,13 +760,8 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
         deviceLogHandler?(line)
     }
 
-    private func readRaw(
-        _ address: UInt16,
-        _ bytes: Int,
-        buffer: Data = Data(),
-        tag: NFCISO15693Tag,
-        handler: @escaping (UInt16, Data, Error?) -> Void
-    ) {
+    private func readRaw(_ address: UInt16, _ bytes: Int, buffer: Data = Data(), tag: NFCISO15693Tag, handler: @escaping (UInt16, Data, Error?) -> Void) {
+        
         var buffer = buffer
         let addressToRead = address + UInt16(buffer.count)
 
@@ -724,16 +773,9 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
         let wordsToRead = UInt8(remainingWords > 12 ? 12 : remainingWords) // real limit is 15
 
         // this is for libre 2 only, ignoring other libre types
-        let readRawCommand = NFCCommand(
-            code: 0xB3,
-            parameters: Data([UInt8(addressToRead & 0x00FF), UInt8(addressToRead >> 8), wordsToRead])
-        )
+        let readRawCommand = NFCCommand(code: 0xB3, parameters: Data([UInt8(addressToRead & 0x00FF), UInt8(addressToRead >> 8), wordsToRead]))
 
-        tag.customCommand(
-            requestFlags: .highDataRate,
-            customCommandCode: Int(readRawCommand.code),
-            customRequestParameters: readRawCommand.parameters
-        ) { response, error in
+        tag.customCommand(requestFlags: .highDataRate, customCommandCode: Int(readRawCommand.code), customRequestParameters: readRawCommand.parameters) { response, error in
             var data = response
 
             if error != nil {
@@ -749,20 +791,12 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
             if remainingBytes == 0 {
                 handler(address, buffer, error)
             } else {
-                self
-                    .readRaw(address, remainingBytes, buffer: buffer, tag: tag) { address, data, error in
-                        handler(address, data, error)
-                    }
+                self.readRaw(address, remainingBytes, buffer: buffer, tag: tag) { address, data, error in handler(address, data, error) }
             }
         }
     }
 
-    private func writeRaw(
-        _ address: UInt16,
-        _ data: Data,
-        tag: NFCISO15693Tag,
-        handler: @escaping (UInt16, Data, Error?) -> Void
-    ) {
+    private func writeRaw(_ address: UInt16, _ data: Data, tag: NFCISO15693Tag, handler: @escaping (UInt16, Data, Error?) -> Void) {
         let backdoor = "deadbeef".utf8
 
         tag.customCommand(requestFlags: .highDataRate, customCommandCode: 0xA4, customRequestParameters: Data(backdoor)) {
@@ -790,21 +824,13 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
                         let blockToWrite = bytesToWrite[i * 8 ... i * 8 + 7]
 
                         // FIXME: doesn't work as the custom commands C1 or A5 for other chips
-                        tag.extendedWriteSingleBlock(
-                            requestFlags: .highDataRate,
-                            blockNumber: startBlock + i,
-                            dataBlock: blockToWrite
-                        ) { error in
+                        tag.extendedWriteSingleBlock(requestFlags: .highDataRate, blockNumber: startBlock + i, dataBlock: blockToWrite) { error in
                             if error != nil {
                                 if i != blocks - 1 { return }
                             }
 
                             if i == blocks - 1 {
-                                tag.customCommand(
-                                    requestFlags: .highDataRate,
-                                    customCommandCode: 0xA2,
-                                    customRequestParameters: Data(backdoor)
-                                ) { _, error in
+                                tag.customCommand(requestFlags: .highDataRate, customCommandCode: 0xA2, customRequestParameters: Data(backdoor)) { _, error in
                                     handler(address, data, error)
                                 }
                             }
@@ -823,31 +849,21 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
 
                     for i in 0 ..< requests {
                         let startIndex = startBlock - 0xF860 / 8 + i * requestBlocks
-                        let endIndex = startIndex +
-                            (i == requests - 1 ? (remainder == 0 ? requestBlocks : remainder) : requestBlocks) -
-                            (requestBlocks > 1 ? 1 : 0)
+                        let endIndex = startIndex + (i == requests - 1 ? (remainder == 0 ? requestBlocks : remainder) : requestBlocks) - (requestBlocks > 1 ? 1 : 0)
                         let blockRange = NSRange(UInt8(startIndex) ... UInt8(endIndex))
 
                         var dataBlocks = [Data]()
                         for j in startIndex ... endIndex { dataBlocks.append(blocksToWrite[j - startIndex]) }
 
                         // TODO: write to 16-bit addresses as the custom cummand C4 for other chips
-                        tag.writeMultipleBlocks(
-                            requestFlags: [.highDataRate, .address],
-                            blockRange: blockRange,
-                            dataBlocks: dataBlocks
-                        ) { error in // TEST
+                        tag.writeMultipleBlocks(requestFlags: [.highDataRate, .address], blockRange: blockRange, dataBlocks: dataBlocks) { error in // TEST
                             if error != nil {
                                 if i != requests - 1 { return }
                             }
 
                             if i == requests - 1 {
                                 // Lock
-                                tag.customCommand(
-                                    requestFlags: .highDataRate,
-                                    customCommandCode: 0xA2,
-                                    customRequestParameters: Data(backdoor)
-                                ) {
+                                tag.customCommand(requestFlags: .highDataRate, customCommandCode: 0xA2, customRequestParameters: Data(backdoor)) {
                                     _, error in
 
                                     handler(address, data, error)
@@ -860,7 +876,7 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
         }
     }
 
-    private func nfcCommand(_ code: Subcommand, unlockCode: UInt32, patchInfo: Data, sensorUID: Data) -> NFCCommand {
+    fileprivate func nfcCommand(_ code: Subcommand, unlockCode: UInt32, patchInfo: Data, sensorUID: Data) -> NFCCommand {
         var b: [UInt8] = []
         var y: UInt16
 
@@ -868,15 +884,10 @@ public class SensorPairingService: NSObject, NFCTagReaderSessionDelegate, Sensor
             // Enables Bluetooth on Libre 2. Returns peripheral MAC address to connect to.
             // unlockCode could be any 32 bit value. The unlockCode and sensor Uid / patchInfo
             // will have also to be provided to the login function when connecting to peripheral.
-            b = [
-                UInt8(unlockCode & 0xFF),
-                UInt8((unlockCode >> 8) & 0xFF),
-                UInt8((unlockCode >> 16) & 0xFF),
-                UInt8((unlockCode >> 24) & 0xFF),
-            ]
-            y = UInt16(patchInfo[4 ... 5]) ^ UInt16(b[1], b[0])
+            b = [UInt8(unlockCode & 0xFF), UInt8((unlockCode >> 8) & 0xFF), UInt8((unlockCode >> 16) & 0xFF), UInt8((unlockCode >> 24) & 0xFF)]
+            y = UInt16(patchInfo[4...5]) ^ UInt16(b[1], b[0])
         } else {
-            y = 0x1B6A
+            y = 0x1b6a
         }
 
         let d = Libre2.usefulFunction(id: [UInt8](sensorUID), x: UInt16(code.rawValue), y: y)
@@ -909,12 +920,12 @@ private struct NFCCommand {
 }
 
 private enum Subcommand: UInt8, CustomStringConvertible {
-    case activate = 0x1B
-    case enableStreaming = 0x1E
-    case unknown0x1a = 0x1A
-    case unknown0x1c = 0x1C
-    case unknown0x1d = 0x1D
-    case unknown0x1f = 0x1F
+    case activate = 0x1b
+    case enableStreaming = 0x1e
+    case unknown0x1a = 0x1a
+    case unknown0x1c = 0x1c
+    case unknown0x1d = 0x1d
+    case unknown0x1f = 0x1f
 
     var description: String {
         switch self {
@@ -924,3 +935,14 @@ private enum Subcommand: UInt8, CustomStringConvertible {
         }
     }
 }
+
+#if targetEnvironment(simulator)
+extension SensorPairingService {
+    /// The enable-streaming command exactly as pairSensor sends it over CoreNFC,
+    /// for SimulatedSensorPairingService, which sends it to libre2sim instead.
+    static func enableStreamingCommand(unlockCode: UInt32, patchInfo: Data, sensorUID: Data) -> (code: UInt8, parameters: Data) {
+        let cmd = SensorPairingService().nfcCommand(.enableStreaming, unlockCode: unlockCode, patchInfo: patchInfo, sensorUID: sensorUID)
+        return (cmd.code, cmd.parameters)
+    }
+}
+#endif

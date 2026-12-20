@@ -104,14 +104,14 @@ extension LibreTransmitterManagerV3 {
             
             // But since Loop only supports 1 glucose reading
             // every 5 minutes, we remove all readings except the newest
-            if let newest = trends.first {
+            if let newest = trends.last {
                 trends = [newest]
             }
             
             // Historical readings have a spacing of 15 minutes between them,
             // trend arrow calculation doesn't make that much sense
             if let historical = glucoseArrayWithPrediction?.historical {
-                let historical2 = self.glucosesToSamplesFilter(historical, startDate: self.getStartDateForFilter(), calculateTrends: false)
+                let historical2 = self.glucosesToSamplesFilter(historical, startDate: self.getStartDateForFilter(), calculateTrends: false, isBackfill: true)
                 if !historical.isEmpty {
                     newGlucoses = historical2
                 }
@@ -129,25 +129,11 @@ extension LibreTransmitterManagerV3 {
 
             self.latestPrediction = prediction?.first
 
-            // Derive safety state from this packet. setObservables publishes on
-            // the main queue, so its observable can still hold the previous value.
-            let isInWarmup = SensorInfo.isInWarmup(
-                sensorMinutesSinceStart: sensorData.minutesSinceStart
-            )
-
             // must be inside this handler as setobservables "depend" on latestbackfill
             self.setObservables(sensorData: sensorData, bleData: nil, metaData: nil)
 
             self.logger.debug("handleGoodReading returned with \(newGlucoses.count) entries")
             self.delegateQueue.async {
-                // During warmup (first 60 minutes), glucose data is unreliable
-                // Don't send to loop to prevent incorrect dosing decisions
-                if isInWarmup {
-                    self.logger.debug("Sensor is in warmup phase, not sending glucose data to loop")
-                    self.cgmManagerDelegate?.cgmManager(self, hasNew: .noData)
-                    return
-                }
-                
                 var result: CGMReadingResult
                 // If several readings from a valid and running sensor come out empty,
                 // we have (with a large degree of confidence) a sensor that has been
@@ -169,16 +155,17 @@ extension LibreTransmitterManagerV3 {
         var prediction: [LibreGlucose] = []
 
         let trends = data.trendMeasurements()
+        let sensorStart = data.date.addingTimeInterval(-60 * Double(data.minutesSinceStart))
 
-        if let temp = createBloodSugarPrediction(trends, calibration: calibration) {
+        if let temp = createBloodSugarPrediction(trends, calibration: calibration, sensorStart: sensorStart) {
             prediction.append(temp)
         }
 
-        entries = LibreGlucose.fromTrendMeasurements(trends, nativeCalibrationData: calibration)
+        entries = LibreGlucose.fromTrendMeasurements(trends, nativeCalibrationData: calibration, sensorStart: sensorStart)
 
         if UserDefaults.standard.mmBackfillFromHistory {
             let history = data.historyMeasurements()
-            historical += LibreGlucose.fromHistoryMeasurements(history, nativeCalibrationData: calibration)
+            historical += LibreGlucose.fromHistoryMeasurements(history, nativeCalibrationData: calibration, sensorStart: sensorStart)
         }
 
         return (trends: entries, historical: historical, prediction: prediction)

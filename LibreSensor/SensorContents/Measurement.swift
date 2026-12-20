@@ -19,9 +19,12 @@ protocol MeasurementProtocol {
 }
 
 extension MeasurementProtocol {
-    func calibratedGlucose(calibrationInfo: SensorData.CalibrationInfo) -> Double {
+    /// Glucose in mg/dL, or nil when the raw data is outside the domain of the algorithm.
+    /// Kept at full precision; rounding happens when the value is displayed or reported
+    func calibratedGlucose(calibrationInfo: SensorData.CalibrationInfo, temperature: Double? = nil) -> Double? {
         // add extraslope and extraoffset as indicated by user in the ui
-        round(glucoseValueFromRaw(calibrationInfo: calibrationInfo)) * calibrationInfo.extraSlope + calibrationInfo.extraOffset
+        glucoseValueFromRaw(calibrationInfo: calibrationInfo, temperature: temperature)
+            .map { $0 * calibrationInfo.extraSlope + calibrationInfo.extraOffset }
     }
 }
 
@@ -36,6 +39,7 @@ public enum MeasurementError: Int, CaseIterable, Codable {
     case REF_R                   = 0x40
     case SIGNAL_SATURATED        = 128    //   0x80
     case SENSOR_SIGNAL_LOW       = 256    //  0x100
+    case LEAK_DETECTED           = 512    //  0x200, named as in LibreLink's DataQuality
     case THERMISTOR_OUT_OF_RANGE = 2048   //  0x800
 
     case TEMP_HIGH               = 8192   // 0x2000

@@ -12,23 +12,40 @@ import CoreNFC
 
 public final class Features {
 
+    static public let allowOneMinuteReadingsKey = "com.loopkit.libre.experimentalMinuteByMinuteForwarding"
+
     static public var logSubsystem = "com.loopkit.libre"
     
     static public var glucoseSettingsRequireAuthentication = false
-    static public var alarmSettingsViewRequiresAuthentication = false
     
     static public var allowsEditingFactoryCalibrationData = false
-    static public var allowOneMinuteReadings = false
-    
-    // Uses Vibration through apples audio api for glucose alarms. This could be considered an api abuse from apple's standpoint;
-    // since apis invoked for this feature are meant for audio streaming apps.
-    // However, there are a couple of good reason for keeping this feature, but behind a featureflag rather than a gui toggle:
-    // * For heavy sleepers, the combination of an alarm at 100% volume + vibration makes it much more likely to wake up during nighttime.
-    // * For this feature to work as intended, Loops info.plist much be amended with "audio" permissions,
-    //      see Loop->Signing & Capabilities->Background Modes->"Audio, AirPlay, Picture in picture" in xcode
-    static public var glucoseAlarmsAlsoCauseVibration = false
+    static public var allowOneMinuteReadings: Bool {
+        get { UserDefaults.standard.bool(forKey: allowOneMinuteReadingsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: allowOneMinuteReadingsKey) }
+    }
+
+    static public let officialAgeOffsetKey = "com.loopkit.libre.officialAgeOffset"
+
+    /// Add the official reader's sensor-age offset to readings (`GlucoseAlgorithm.OfficialAgeOffset`).
+    /// Off by default: it raises readings on a new sensor, lows most of all.
+    static public var officialAgeOffsetEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: officialAgeOffsetKey) }
+        set { UserDefaults.standard.set(newValue, forKey: officialAgeOffsetKey) }
+    }
+
+    static var currentMinimumDirectUpdateInterval: TimeInterval {
+        minimumDirectUpdateInterval(oneMinuteReadingsEnabled: allowOneMinuteReadings)
+    }
+
+    static func minimumDirectUpdateInterval(oneMinuteReadingsEnabled: Bool) -> TimeInterval {
+        (oneMinuteReadingsEnabled ? 0.8 : 4.5) * 60
+    }
     
     static var phoneNFCAvailable: Bool {
+        #if targetEnvironment(simulator)
+        return true // pairing talks to libre2sim instead of CoreNFC
+        #else
         return NFCNDEFReaderSession.readingAvailable
+        #endif
     }
 }

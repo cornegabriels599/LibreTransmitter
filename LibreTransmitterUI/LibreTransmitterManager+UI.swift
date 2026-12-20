@@ -8,7 +8,6 @@
 import SwiftUI
 import LoopKit
 import LoopKitUI
-import HealthKit
 import LibreTransmitter
 import Combine
 
@@ -24,7 +23,7 @@ private struct LibreStatusHighlight: DeviceStatusHighlight {
     let state: DeviceStatusHighlightState
 }
 
-extension LibreTransmitterManagerV3: CGMManagerUI {
+extension LibreTransmitterManagerV3: @retroactive CGMManagerUI {
 
     public var cgmStatusBadge: DeviceStatusBadge? {
         nil
@@ -55,7 +54,6 @@ extension LibreTransmitterManagerV3: CGMManagerUI {
             notifyDelete: wantToTerminateNotifier,
             notifyReset: wantToResetCGMManagerNotifier,
             notifyReconnect:wantToRestablishConnectionNotifier,
-            alarmStatus: self.alarmStatus,
             pairingService: self.pairingService,
             bluetoothSearcher: self.bluetoothSearcher
         )
@@ -78,6 +76,7 @@ extension LibreTransmitterManagerV3: CGMManagerUI {
         
         wantToRestablishConnectionNotifier.listenOnce { [weak self, weak nav] in
             self?.logger.debug("CGM wants to RestablishConnection")
+            self?.publishPendingLibre2ActivationIfAvailable()
             self?.establishProxy()
             nav?.notifyComplete()
         }
@@ -92,11 +91,9 @@ extension LibreTransmitterManagerV3: CGMManagerUI {
             self?.disconnect()
 
             UserDefaults.standard.preSelectedDevice = nil
-            self?.notifyDelegateOfDeletion {
-                DispatchQueue.main.async {
-                    nav?.notifyComplete()
-
-                }
+            Task { @MainActor in
+                await self?.delete()
+                nav?.notifyComplete()
             }
 
         }
@@ -119,12 +116,8 @@ extension LibreTransmitterManagerV3: CGMManagerUI {
 
     public var cgmLifecycleProgress: DeviceLifecycleProgress? {
         if sensorInfoObservable.isInWarmup {
-            return LibreLifecycleProgress(
-                percentComplete: sensorInfoObservable.warmupProgress,
-                progressState: .warning
-            )
+            return LibreLifecycleProgress(percentComplete: sensorInfoObservable.warmupProgress, progressState: .warning)
         }
-
         if self.sensorInfoObservable.activatedAt == nil {
             // This is the initial state before the plugin
             // has connected to the sensor and retrieved its cgmLifecycleProgress
@@ -148,9 +141,13 @@ extension LibreTransmitterManagerV3: CGMManagerUI {
     }
 }
 
-extension LibreTransmitterManagerV3: DeviceManagerUI {
+extension LibreTransmitterManagerV3: @retroactive DeviceManagerUI {
     public static var onboardingImage: UIImage? {
         nil
+    }
+
+    public static var pickerImage: UIImage? {
+        UIImage(named: "libresensor200", in: Bundle.current, compatibleWith: nil)
     }
 
     public var smallImage: UIImage? {

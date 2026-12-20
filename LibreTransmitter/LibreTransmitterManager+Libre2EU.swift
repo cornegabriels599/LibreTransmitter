@@ -1,53 +1,107 @@
+//
+//  LibreTransmitterManager+Libre2EU.swift
+//  LibreTransmitter
+//
+//  Created by LoopKit Authors on 25/04/2022.
+//  Copyright © 2022 Mark Wilson. All rights reserved.
+//
+
 import Foundation
 import LoopKit
 
-public extension LibreTransmitterManagerV3 {
-    func libreSensorDidUpdate(with error: LibreError) {
-        delegateQueue.async {
+extension LibreTransmitterManagerV3 {
+
+    /// Whether a sensor `age` minutes old is past its wear limit (`maxAge`, the FRAM footer's
+    /// maxMinutesWearTime). Readings are reported up to and including the limit minute; 0 means the
+    /// limit is unknown, and then nothing is cut off.
+    static func isPastWearLimit(age: Int, maxAge: Int) -> Bool {
+        maxAge > 0 && age > maxAge
+    }
+
+    /// Whether a BLE packet's history readings can be dated with confidence. The packet's history
+    /// slots are placed on the 15-minute grid as ((age - 2) / 15) * 15 and the two before it; reading
+    /// the same records from FRAM puts the newest one 3 minutes after its grid minute instead. The two
+    /// agree except when age is 2 minutes past a grid minute, where they differ by a whole slot, so a
+    /// packet's history readings are not used then (its trend readings still are).
+    static func historyIsUnambiguous(age: Int) -> Bool {
+        age % 15 != 2
+    }
+
+    /// Spacing (seconds) kept between backfilled readings, and between them and the readings around
+    /// the gap: about Loop's five-minute cadence, with the same tolerance as BLE delivery.
+    static let bleBackfillSpacing: TimeInterval = 4.5 * 60
+
+    /// Readings to backfill over a gap in Libre 2 BLE delivery: from `candidates` (a packet's history
+    /// readings, 2-46 minutes old on the 15-minute grid, and its older trend readings), those dated after
+    /// `lastReported` and before `newest`, at least `bleBackfillSpacing` from each other and from both
+    /// ends, newest first. Empty unless more than one delivery was missed (`newest` more than
+    /// 7 minutes after `lastReported`) or when there is no last reported reading.
+    static func bleBackfill(_ candidates: [LibreGlucose], lastReported: Date?, newest: Date) -> [LibreGlucose] {
+        guard let lastReported, newest.timeIntervalSince(lastReported) > 7 * 60 else {
+            return []
+        }
+        var picked = [LibreGlucose]()
+        var previous = newest
+        for reading in candidates.sorted(by: { $0.startDate > $1.startDate }) {
+            guard previous.timeIntervalSince(reading.startDate) >= bleBackfillSpacing,
+                  reading.startDate.timeIntervalSince(lastReported) >= bleBackfillSpacing else {
+                continue
+            }
+            picked.append(reading)
+            previous = reading.startDate
+        }
+        return picked
+    }
+
+    public func libreSensorDidUpdate(with error: LibreError) {
+
+        self.delegateQueue.async {
             self.logDeviceCommunication("Sensor error \(error)", type: .error)
             self.cgmManagerDelegate?.cgmManager(self, hasNew: .error(error))
         }
-    }
 
-    func libreSensorDidUpdate(with bleData: Libre2.LibreBLEResponse, and Device: LibreTransmitterMetadata) {
-        logger.debug("Received Libre 2 BLE packet age=\(bleData.age) trendCount=\(bleData.trend.count)")
+    }
+    
+
+   
+    
+    public func libreSensorDidUpdate(with bleData: Libre2.LibreBLEResponse, and Device: LibreTransmitterMetadata) {
+        self.logger.debug("got sensordata: \(String(describing: bleData))")
         let typeDesc = Device.sensorType().debugDescription
 
         let now = Date()
-        // only one reading per 1 minute / 5 minutes
-        let mins = Features.allowOneMinuteReadings ? 0.8 : 4.5
-        if let earlierplus = lastDirectUpdate?.addingTimeInterval(mins * 60), earlierplus >= now {
-            logger.debug("last ble update was less than \(mins) minutes ago, aborting loop update")
-            // self.logDeviceCommunication("Sensor didUpdate (not used) \(bleData)", type: .receive)
+        // Leave a small tolerance around the sensor's nominal 1- or 5-minute cadence.
+        let minimumUpdateInterval = Features.currentMinimumDirectUpdateInterval
+        if !Self.directUpdateIsDue(lastUpdate: lastDirectUpdate, now: now, minimumInterval: minimumUpdateInterval) {
+            logger.debug("last BLE update was less than \(minimumUpdateInterval) seconds ago, aborting Loop update")
+            //self.logDeviceCommunication("Sensor didUpdate (not used) \(bleData)", type: .receive)
             return
         }
 
-        logger.debug("Connected directly to supported Libre sensor type \(typeDesc)")
-        logDeviceCommunication(
-            "Libre sensor packet received; age=\(bleData.age), trendCount=\(bleData.trend.count)",
-            type: .receive
-        )
+        logger.debug("Directly connected to libresensor of type \(typeDesc). Details:  \(Device.description)")
+        
+        self.logDeviceCommunication("Sensor \(typeDesc) didUpdate \(bleData)", type: .receive)
+        
 
         guard let mapping = UserDefaults.standard.calibrationMapping,
               let calibrationData,
-              let sensor = UserDefaults.standard.preSelectedSensor
-        else {
+              let sensor = UserDefaults.standard.preSelectedSensor else {
             logger.error("calibrationdata, sensor uid or mapping missing, could not continue")
-
-            delegateQueue.async {
+            
+            
+            
+            self.delegateQueue.async {
                 self.cgmManagerDelegate?.cgmManager(self, hasNew: .error(LibreError.noCalibrationData))
             }
             return
         }
+        
+        
 
-        guard mapping.reverseFooterCRC == calibrationData.isValidForFooterWithReverseCRCs,
-              mapping.uuid == sensor.uuid
-        else {
-            logger
-                .error(
-                    "Calibrationdata was not correct for these bluetooth packets. This is a fatal error, we cannot calibrate without re-pairing"
-                )
-            delegateQueue.async {
+        guard mapping.reverseFooterCRC == calibrationData.isValidForFooterWithReverseCRCs &&
+                mapping.uuid == sensor.uuid else {
+            logger.error("Calibrationdata was not correct for these bluetooth packets. This is a fatal error, we cannot calibrate without re-pairing")
+            self.delegateQueue.async {
                 self.cgmManagerDelegate?.cgmManager(self, hasNew: .error(LibreError.noCalibrationData))
             }
             return
@@ -56,63 +110,134 @@ public extension LibreTransmitterManagerV3 {
         if sensor.maxAge > 0 {
             let minutesLeft = Double(sensor.maxAge - bleData.age)
             NotificationHelper.sendSensorExpireAlertIfNeeded(minutesLeft: minutesLeft)
+
         }
 
-        let authoritativeActivatedAt = Date() - TimeInterval(minutes: Double(bleData.age))
-        PendingLibre2ActivationStore().reconcile(
-            sensorUID: sensor.uuid,
-            authoritativeActivatedAt: authoritativeActivatedAt
-        )
-        verifySensorChange(for: sensor.uuid, activatedAt: authoritativeActivatedAt)
+        // Past its wear limit the sensor's readings are no longer reported, as the official reader
+        // stops then too. The FRAM/transmitter path stops on the sensor's own state byte instead.
+        guard !Self.isPastWearLimit(age: bleData.age, maxAge: sensor.maxAge) else {
+            logger.debug("sensor age \(bleData.age) is past its wear limit \(sensor.maxAge), not reporting readings")
+            delegate.notify { delegate in
+                delegate?.cgmManager(self, hasNew: .error(LibreError.expiredSensor))
+            }
+            return
+        }
 
-        let sortedTrends = bleData.trend.sorted { $0.date > $1.date }
 
-        let glucose = LibreGlucose.fromTrendMeasurements(sortedTrends, nativeCalibrationData: calibrationData)
+        let sensorStart = now - TimeInterval(minutes: Double(bleData.age))
+        PendingLibre2ActivationStore().reconcile(sensorUID: sensor.uuid, authoritativeActivatedAt: sensorStart)
+        verifySensorChange(for: sensor.uuid, activatedAt: sensorStart)
+        // Do not update prediction, cache, or backfill during the warmup interval.
+        guard !SensorInfo.isInWarmup(sensorMinutesSinceStart: bleData.age) else {
+            setObservables(sensorData: nil, bleData: bleData, metaData: Device)
+            delegateQueue.async { self.cgmManagerDelegate?.cgmManager(self, hasNew: .noData) }
+            return
+        }
+           
+        
 
-        var newGlucose: [NewGlucoseSample] = glucosesToSamplesFilter(glucose, startDate: getStartDateForFilter())
+        let sortedTrends = bleData.trend.sorted { $0.date > $1.date}
+
+        let glucose = LibreGlucose.fromTrendMeasurements(sortedTrends, nativeCalibrationData: calibrationData, sensorStart: Date() - TimeInterval(minutes: Double(bleData.age)))
+
+        let filterStart = getStartDateForFilter()
+        var newGlucose : [NewGlucoseSample] = glucosesToSamplesFilter(glucose, startDate: filterStart)
         // For libre2 bluetooth we do need all trend elements to calculate trendarrow,
         // but we can't report all those trends back to loop
-        if let newest = newGlucose.first {
+        if let newest = newGlucose.last {
             newGlucose = [newest]
         }
 
-        if newGlucose.isEmpty {
-            countTimesWithoutData &+= 1
-        } else {
-            latestBackfill = glucose.max { $0.startDate < $1.startDate }
-            latestPrediction = createBloodSugarPrediction(bleData.trend, calibration: calibrationData)
-            logger.debug("latestbackfill set to \(self.latestBackfill.debugDescription)")
-            countTimesWithoutData = 0
+        // After a gap in delivery (out of range, the app suspended), backfill it from the packet's
+        // history readings (15-minute grid, up to 46 minutes back) and older trend readings, marked
+        // as backfill, when "Backfill from history" is on. Nothing changes while readings arrive on time.
+        if UserDefaults.standard.mmBackfillFromHistory, let newest = newGlucose.first {
+            let history = Self.historyIsUnambiguous(age: bleData.age)
+                ? LibreGlucose.fromHistoryMeasurements(bleData.history, nativeCalibrationData: calibrationData,
+                                                       sensorStart: Date() - TimeInterval(minutes: Double(bleData.age)))
+                : []
+            let backfill = Self.bleBackfill(history + glucose, lastReported: filterStart, newest: newest.date)
+            if !backfill.isEmpty {
+                logger.debug("backfilling \(backfill.count) readings over a BLE gap")
+                newGlucose = glucosesToSamplesFilter(backfill, startDate: filterStart, calculateTrends: false, isBackfill: true) + newGlucose
+            }
         }
 
-        // Derive safety state from this packet. setObservables publishes on
-        // the main queue, so its observable can still hold the previous value.
-        let isInWarmup = SensorInfo.isInWarmup(sensorMinutesSinceStart: bleData.age)
-
-        setObservables(sensorData: nil, bleData: bleData, metaData: Device)
-
-        logger.debug("handleGoodReading returned with \(newGlucose.count) entries")
-        delegateQueue.async {
-            // During warmup (first 60 minutes), glucose data is unreliable
-            // Don't send to loop to prevent incorrect dosing decisions
-            if isInWarmup {
-                self.logger.debug("Sensor is in warmup phase, not sending glucose data to loop")
-                self.cgmManagerDelegate?.cgmManager(self, hasNew: .noData)
-                return
+        if newGlucose.isEmpty {
+            // Before the first reading has been delivered, an empty packet is tried again with the next
+            // one and doesn't count towards the "no valid sensor data" error, which assumes the interval.
+            if hasDeliveredReading {
+                self.countTimesWithoutData &+= 1
             }
-
-            var result: CGMReadingResult
-            // If several readings from a valid and running sensor come out empty,
-            // we have (with a large degree of confidence) a sensor that has been
-            // ripped off the body
-            if self.countTimesWithoutData > 1 {
-                result = .error(LibreError.noValidSensorData)
-            } else {
-                result = newGlucose.isEmpty ? .noData : .newData(newGlucose)
+            // The first reading after a (re)start is always shown in settings, even when the filter
+            // leaves nothing to report to Loop. Settings read latestBackfill, which stays untouched
+            // here so the next filter start is still the date of what Loop has.
+            let valid = glucose.filter { $0.isStateValid }
+            if latestBackfill == nil, let newest = valid.max(by: { $0.startDate < $1.startDate }) {
+                DispatchQueue.main.async {
+                    self.glucoseInfoObservable.glucose = newest.quantity
+                    self.glucoseInfoObservable.date = newest.timestamp
+                }
             }
+            logDeviceCommunication("No reading to report to Loop: \(glucose.count) computed, \(valid.count) valid, "
+                + "newest valid \(valid.map { Int(now.timeIntervalSince($0.startDate)) }.min().map(String.init) ?? "none") s old, "
+                + "filter start \(filterStart.map { "\(Int(now.timeIntervalSince($0))) s ago" } ?? "none")", type: .connection)
+        } else {
+            hasDeliveredReading = true
+            self.latestBackfill = glucose.max { $0.startDate < $1.startDate }
+            // The newest reading carries the trend; backfilled readings before it don't
+            if let latestBackfill, let newestSample = newGlucose.max(by: { $0.date < $1.date }) {
+                self.glucoseDisplay = ConcreteGlucoseDisplayable(
+                    isStateValid: latestBackfill.isStateValid,
+                    trendType: newestSample.trend,
+                    isLocal: true,
+                    trendRate: newestSample.trendRate
+                )
+            }
+            self.latestPrediction =  self.createBloodSugarPrediction(bleData.trend, calibration: calibrationData,
+                                                                sensorStart: Date() - TimeInterval(minutes: Double(bleData.age)))
+            self.logger.debug("latestbackfill set to \(self.latestBackfill.debugDescription)")
+            self.countTimesWithoutData = 0
+        }
+
+        self.setObservables(sensorData: nil, bleData: bleData, metaData: Device)
+
+        self.logger.debug("handleGoodReading returned with \(newGlucose.count) entries")
+        let result: CGMReadingResult
+        // If several readings from a valid and running sensor come out empty,
+        // we have (with a large degree of confidence) a sensor that has been
+        // ripped off the body
+        if self.countTimesWithoutData > 1 {
+            result = .error(LibreError.noValidSensorData)
+        } else {
+            result = newGlucose.isEmpty ? .noData : .newData(newGlucose)
+        }
+        self.delegateQueue.async {
             self.cgmManagerDelegate?.cgmManager(self, hasNew: result)
         }
 
-        lastDirectUpdate = Date()
+        // Until the first reading has been handed to Loop, a packet that gave nothing is tried again
+        // with the next one, a minute later. After that every update starts the interval, as before.
+        if Self.startsUpdateInterval(after: result, hasDeliveredReading: hasDeliveredReading) {
+            lastDirectUpdate = Date()
+        }
+
+    }
+
+    /// Whether an update ends in the minimum interval until the next one: when it gave readings for
+    /// Loop, or once a reading has been delivered since the manager started.
+    static func startsUpdateInterval(after result: CGMReadingResult, hasDeliveredReading: Bool) -> Bool {
+        if case .newData(let samples) = result, !samples.isEmpty {
+            return true
+        }
+        return hasDeliveredReading
+    }
+
+    /// Whether a BLE update at `now` is allowed after one at `lastUpdate`.
+    static func directUpdateIsDue(lastUpdate: Date?, now: Date, minimumInterval: TimeInterval) -> Bool {
+        guard let lastUpdate else {
+            return true
+        }
+        return lastUpdate.addingTimeInterval(minimumInterval) < now
     }
 }
